@@ -12,6 +12,7 @@ import {
 } from 'react-native';
 
 import { Palette, Radii, Shadows } from '@/constants/theme';
+import { supabase } from '@/lib/supabase';
 import type { UserRole } from '@/context/auth-context';
 
 type ForgotPasswordModalProps = {
@@ -33,6 +34,7 @@ export function ForgotPasswordModal({
 
   useEffect(() => {
     if (visible) {
+      // eslint-disable-next-line react-hooks/set-state-in-effect
       setValue(initialIdentifier);
       setSubmitted(false);
       setError(null);
@@ -41,7 +43,7 @@ export function ForgotPasswordModal({
 
   const isDriver = role === 'driver';
 
-  const handleSubmit = () => {
+  const handleSubmit = async () => {
     const trimmed = value.trim();
     if (!trimmed) {
       setError(
@@ -50,6 +52,17 @@ export function ForgotPasswordModal({
           : 'Enter your Manager email or employee ID.'
       );
       return;
+    }
+    if (!isDriver) {
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmed)) {
+        setError('Enter a valid manager email address.');
+        return;
+      }
+      const { error: resetError } = await supabase.auth.resetPasswordForEmail(trimmed);
+      if (resetError) {
+        setError('Could not send password reset instructions.');
+        return;
+      }
     }
     setError(null);
     setSubmitted(true);
