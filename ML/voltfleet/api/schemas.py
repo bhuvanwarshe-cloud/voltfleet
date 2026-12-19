@@ -12,6 +12,9 @@ class HealthResponse(BaseModel):
     model_loaded: bool
     model_path: Optional[str] = None
     geo_mode: str
+    approximate_geography: bool = True
+    energy_mode: str = "physics_v2"
+    traffic_source: str = "uncalibrated_assumption"
     simulated_data: bool = True
 
 
@@ -38,7 +41,7 @@ class RunRequest(BaseModel):
     seed: Optional[int] = None
     num_vans: Optional[int] = Field(default=None, ge=3, le=15)
     num_jobs: Optional[int] = Field(default=None, ge=1, le=200)
-    policy: Literal["ppo", "nearest", "heuristic", "random"] = "ppo"
+    policy: Literal["ppo", "rolling_horizon", "nearest", "heuristic", "random"] = "ppo"
     allow_fallback: bool = False
 
 
@@ -46,6 +49,8 @@ class RunResponse(BaseModel):
     run_id: str
     policy: str
     seed: int
+    geo_mode: str = "fallback"
+    approximate_geography: bool = True
     fallback_mode: bool = False
     inference_ms_mean: float
     kpis: Dict[str, float]
@@ -63,7 +68,7 @@ class SessionCreateRequest(BaseModel):
     seed: int = 42
     num_vans: Optional[int] = Field(default=None, ge=3, le=15)
     num_jobs: Optional[int] = Field(default=None, ge=1, le=200)
-    policy: Literal["ppo", "nearest", "heuristic", "random"] = "ppo"
+    policy: Literal["ppo", "rolling_horizon", "nearest", "heuristic", "random"] = "ppo"
     allow_fallback: bool = False
 
 

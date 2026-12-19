@@ -54,7 +54,11 @@ class FleetEnv(gym.Env):
         num_chargers: Optional[int] = None,
         traffic_variation: bool = True,
         disruption_prob: float = 0.25,
+        hard_case_prob: float = 0.20,
         fixed_scenario: Optional[Scenario] = None,
+        exec_energy_scale: float = 1.0,
+        exec_traffic_noise: bool = False,
+        allow_empirical_stranding: bool = False,
     ) -> None:
         super().__init__()
         self.cfg = cfg if cfg is not None else load_config(config_path)
@@ -67,14 +71,20 @@ class FleetEnv(gym.Env):
         self.num_chargers = num_chargers
         self.traffic_variation = traffic_variation
         self.disruption_prob = disruption_prob
+        self.hard_case_prob = hard_case_prob
         self.fixed_scenario = fixed_scenario
+        self.exec_energy_scale = float(exec_energy_scale)
+        self.exec_traffic_noise = bool(exec_traffic_noise)
+        self.allow_empirical_stranding = bool(allow_empirical_stranding)
 
         self.k_jobs = self.cfg.env.k_jobs
         self.m_chargers = self.cfg.env.m_chargers
 
-        self.obs_dim = (
+        base_obs_dim = (
             10 + (self.MAX_FLEET_SLOTS * 16) + 11 + (13 * self.k_jobs) + (9 * self.m_chargers) + 8
         )
+        self.extra_obs_dim = (6 + self.k_jobs) if self.cfg.env.obs_mode == "v2_extended" else 0
+        self.obs_dim = base_obs_dim + self.extra_obs_dim
         self.observation_space = spaces.Box(
             low=-np.inf, high=np.inf, shape=(self.obs_dim,), dtype=np.float32
         )
@@ -89,6 +99,7 @@ class FleetEnv(gym.Env):
         self._rng = np.random.default_rng(0)
         self._last_obs = np.zeros(self.obs_dim, dtype=np.float32)
         self._ep_reward_components: Dict[str, float] = {}
+        self._decision_dts: List[float] = []
 
     def reset(
         self,
@@ -129,9 +140,18 @@ class FleetEnv(gym.Env):
                 num_chargers=self.num_chargers,
                 traffic_variation=self.traffic_variation,
                 disruption_prob=self.disruption_prob,
+                hard_case_prob=self.hard_case_prob,
             )
 
-        self.sim = FleetSimulator(self.geo, self.cfg, scen)
+        self.sim = FleetSimulator(
+            self.geo,
+            self.cfg,
+            scen,
+            exec_energy_scale=self.exec_energy_scale,
+            exec_traffic_noise=self.exec_traffic_noise,
+            allow_empirical_stranding=self.allow_empirical_stranding,
+        )
+        self._decision_dts = []
         self._ep_reward_components = {
             "delivery": 0.0,
             "failed": 0.0,
@@ -265,10 +285,84 @@ class FleetEnv(gym.Env):
         op_chargers.sort(key=lambda c: self.geo.time(van.node_key, c.node_key))
         self.cand_chargers = [op_chargers[i] if i < len(op_chargers) else None for i in range(self.m_chargers)]
 
-        self.cand_charge_then_job = [
-            self._find_best_charge_then_job(van, job) if job is not None else None
-            for job in self.cand_jobs
-        ]
+        if van.soc >= 0.90:
+            self.cand_charge_then_job = [None] * self.k_jobs
+            return
+
+        # Precompute feasible chargers for `van` once across all k_jobs candidates
+        feasible_chg_info = []
+        v_max = van.vehicle_type_cfg.max_speed_kmh if van.vehicle_type_cfg is not None else 65.0
+        for ch in op_chargers:
+            if not self.sim.is_charger_feasible(van, ch):
+                continue
+            best_plug = max(
+                (pl for pl in ch.plugs if (pl.plug_type == "DC" and van.max_dc_kw > 0) or (pl.plug_type == "AC" and van.max_ac_kw > 0)),
+                key=lambda pl: min(pl.power_kw, van.max_dc_kw if pl.plug_type == "DC" else van.max_ac_kw),
+                default=None,
+            )
+            if best_plug is None:
+                continue
+            d_vc = self.geo.dist(van.node_key, ch.node_key)
+            t_vc = leg_time_min(self.geo.time(van.node_key, ch.node_key), tf)
+            e_vc = leg_energy_kwh(
+                d_vc, van.base_kwh_per_km, 0.0, tf, self.cfg.energy, van.consumption_scale,
+                vehicle_physics=van.vehicle_type_cfg, speed_kmh=min(v_max, 22.0 / max(0.25, tf)),
+            )
+            e_at_c = van.energy_kwh - e_vc
+            tf_c = self.sim.traffic.factor(self.sim.t + t_vc, self.geo.zone(ch.node_key))
+            q_wait = 0.0 if ch.free_plugs_for(van) else (len(ch.queue) + 1) * 15.0 / max(1, len(ch.plugs))
+            feasible_chg_info.append((ch, t_vc, e_at_c, tf_c, best_plug, q_wait))
+
+        if not feasible_chg_info:
+            self.cand_charge_then_job = [None] * self.k_jobs
+            return
+
+        reserve_kwh = self.cfg.fleet.safe_reserve_frac * van.usable_capacity_kwh
+        ctd_list: List[Optional[Tuple[ChargerState, float]]] = []
+        for job in self.cand_jobs:
+            if job is None or job.status != "PENDING" or job.weight_kg > van.payload_kg:
+                ctd_list.append(None)
+                continue
+            e_dc = self.sim.min_energy_to_nearest_working_charger(job.drop_key, van)
+            best_opt: Optional[Tuple[ChargerState, float]] = None
+            best_total_t = float("inf")
+            for ch, t_vc, e_at_c, tf_c, best_plug, q_wait in feasible_chg_info:
+                spd_c = min(v_max, 22.0 / max(0.25, tf_c))
+                e_cp = leg_energy_kwh(
+                    self.geo.dist(ch.node_key, job.pickup_key),
+                    van.base_kwh_per_km, 0.0, tf_c, self.cfg.energy, van.consumption_scale,
+                    vehicle_physics=van.vehicle_type_cfg, speed_kmh=spd_c,
+                )
+                e_pd = leg_energy_kwh(
+                    self.geo.dist(job.pickup_key, job.drop_key),
+                    van.base_kwh_per_km, job.weight_kg, tf_c, self.cfg.energy, van.consumption_scale,
+                    vehicle_physics=van.vehicle_type_cfg, speed_kmh=spd_c,
+                )
+                needed_kwh = e_cp + e_pd + e_dc + reserve_kwh
+                target_soc = min(0.95, max(0.50, (needed_kwh / max(van.usable_capacity_kwh, 1e-9)) + 0.03))
+                if target_soc * van.usable_capacity_kwh < needed_kwh - 1e-6:
+                    continue
+                chg_min, _ = estimate_charge_minutes_and_cost(
+                    start_t_min=self.sim.t + t_vc,
+                    start_energy_kwh=e_at_c,
+                    usable_capacity_kwh=van.usable_capacity_kwh,
+                    target_soc=target_soc,
+                    plug_kw=best_plug.power_kw,
+                    plug_type=best_plug.plug_type,
+                    van_max_ac_kw=van.max_ac_kw,
+                    van_max_dc_kw=van.max_dc_kw,
+                    tariff=self.cfg.tariff,
+                    charging_cfg=self.cfg.charging,
+                    stress_cfg=self.cfg.stress,
+                )
+                t_cp = leg_time_min(self.geo.time(ch.node_key, job.pickup_key), tf_c)
+                t_pd = leg_time_min(self.geo.time(job.pickup_key, job.drop_key), tf_c)
+                total_t = t_vc + q_wait + chg_min + t_cp + t_pd
+                if total_t < best_total_t:
+                    best_total_t = total_t
+                    best_opt = (ch, round(target_soc, 3))
+            ctd_list.append(best_opt)
+        self.cand_charge_then_job = ctd_list
 
     def _is_half_split_feasible(self, van: VanState, job: JobState) -> bool:
         assert self.sim is not None
@@ -306,24 +400,43 @@ class FleetEnv(gym.Env):
 
         # K..K+M-1 (55%) and K+M..K+2M-1 (85%) — avoid pointless top-ups when SoC >= 65%
         has_any_direct = bool(np.any(mask[: self.k_jobs]))
-        for idx, ch in enumerate(self.cand_chargers):
-            if ch is not None and self.sim.is_charger_feasible(van, ch):
-                if van.soc < 0.50:
-                    mask[self.k_jobs + idx] = True
-                if van.soc < 0.65 or (not has_any_direct and van.soc < 0.80):
-                    mask[self.k_jobs + self.m_chargers + idx] = True
+        need_chg_check = (van.soc < 0.65) or (not has_any_direct and van.soc < 0.80)
+        feasible_chg_ids: set[str] = set()
+        infeasible_chg_ids: set[str] = set()
+        dual_levels = bool(self.cfg.env.allow_dual_charge_levels)
+        if need_chg_check:
+            for idx, ch in enumerate(self.cand_chargers):
+                if ch is not None:
+                    if self.sim.is_charger_feasible(van, ch):
+                        feasible_chg_ids.add(ch.id)
+                        if dual_levels and van.soc < 0.50:
+                            mask[self.k_jobs + idx] = True
+                        mask[self.k_jobs + self.m_chargers + idx] = True
+                    else:
+                        infeasible_chg_ids.add(ch.id)
 
         # K+2M..2K+2M-1: charge-then-deliver (only when direct job idx is NOT feasible due to energy)
         base_ctd = self.k_jobs + 2 * self.m_chargers
-        for idx, opt in enumerate(self.cand_charge_then_job):
-            if opt is not None and not mask[idx]:
-                mask[base_ctd + idx] = True
+        if self.cfg.env.allow_ctd_actions:
+            for idx, opt in enumerate(self.cand_charge_then_job):
+                job = self.cand_jobs[idx]
+                if opt is not None and job is not None and job.status == "PENDING" and not mask[idx]:
+                    ch_opt = opt[0]
+                    if ch_opt.id in feasible_chg_ids:
+                        mask[base_ctd + idx] = True
+                    elif ch_opt.id not in infeasible_chg_ids and ch_opt.is_operational_at(self.sim.t):
+                        if self.sim.is_charger_feasible(van, ch_opt):
+                            feasible_chg_ids.add(ch_opt.id)
+                            mask[base_ctd + idx] = True
+                        else:
+                            infeasible_chg_ids.add(ch_opt.id)
 
         # 25..32: split divisible job & take half
         base_split = self.wait_action_idx + 1
-        for idx, job in enumerate(self.cand_jobs):
-            if job is not None and self._is_half_split_feasible(van, job):
-                mask[base_split + idx] = True
+        if self.cfg.env.allow_split_actions:
+            for idx, job in enumerate(self.cand_jobs):
+                if job is not None and self._is_half_split_feasible(van, job):
+                    mask[base_split + idx] = True
 
         has_direct_job = bool(np.any(mask[: self.k_jobs])) or bool(np.any(mask[base_split:]))
         has_other = bool(np.any(mask[: self.wait_action_idx])) or bool(np.any(mask[base_split:]))
@@ -343,7 +456,7 @@ class FleetEnv(gym.Env):
 
         # 1. Active Van block (10)
         nx, ny = self.geo.norm_coords(van.node_key)
-        obs[p] = np.clip(van.soc, 0.0, 1.0)
+        obs[p] = 0.0 if van.soc < 0.0 else (1.0 if van.soc > 1.0 else van.soc)
         obs[p + 1] = van.health
         obs[p + 2] = van.usable_capacity_kwh / 40.0
         obs[p + 3] = nx
@@ -368,7 +481,7 @@ class FleetEnv(gym.Env):
                 obs[p + 2] = 1.0 if ov.state in ("IDLE", "WAITING") else 0.0
                 obs[p + 3] = 1.0 if ov.state in ("CHARGING", "QUEUED", "TO_CHARGER") else 0.0
                 obs[p + 4] = 1.0 if ov.state == "BROKEN" else 0.0
-                obs[p + 5] = np.clip(ov.soc, 0.0, 1.0)
+                obs[p + 5] = 0.0 if ov.soc < 0.0 else (1.0 if ov.soc > 1.0 else ov.soc)
                 obs[p + 6] = ov.usable_capacity_kwh / 40.0
                 obs[p + 7] = ov.payload_kg / 1000.0
                 obs[p + 8] = ov.current_payload_kg / 1000.0
@@ -376,7 +489,7 @@ class FleetEnv(gym.Env):
                 obs[p + 10] = min(2.0, ov.leg_travelled_km / 25.0)
                 obs[p + 11] = min(2.0, ov.leg_remaining_km / 25.0)
                 obs[p + 12] = min(2.0, max(0.0, (free_t - self.sim.t) / 120.0))
-                obs[p + 13] = np.clip(end_soc, 0.0, 1.0)
+                obs[p + 13] = 0.0 if end_soc < 0.0 else (1.0 if end_soc > 1.0 else end_soc)
                 obs[p + 14] = ex
                 obs[p + 15] = ey
             p += 16
@@ -385,9 +498,10 @@ class FleetEnv(gym.Env):
         day_len = max(self.sim.day_end, 1.0)
         angle = 2.0 * math.pi * (self.sim.t / day_len)
         tf_now = self.sim.traffic.factor(self.sim.t, self.geo.zone(van.node_key))
+        t_frac = self.sim.t / day_len
         obs[p] = math.sin(angle)
         obs[p + 1] = math.cos(angle)
-        obs[p + 2] = np.clip(self.sim.t / day_len, 0.0, 1.0)
+        obs[p + 2] = 0.0 if t_frac < 0.0 else (1.0 if t_frac > 1.0 else t_frac)
         obs[p + 3] = price_per_kwh(self.sim.t, "AC", self.cfg.tariff) / 12.0
         obs[p + 4] = tf_now / 2.5
         for z in range(3):
@@ -428,15 +542,17 @@ class FleetEnv(gym.Env):
                 obs[p + 1] = min(2.0, t1 / 60.0)
                 obs[p + 2] = min(2.0, t2 / 60.0)
                 obs[p + 3] = min(2.0, total_e / max(van.usable_capacity_kwh, 1e-9))
-                obs[p + 4] = np.clip(soc_after, -1.0, 1.0)
-                obs[p + 5] = np.clip(slack / 180.0, -1.0, 1.0)
+                obs[p + 4] = -1.0 if soc_after < -1.0 else (1.0 if soc_after > 1.0 else soc_after)
+                slack_norm = slack / 180.0
+                obs[p + 5] = -1.0 if slack_norm < -1.0 else (1.0 if slack_norm > 1.0 else slack_norm)
                 obs[p + 6] = min(2.0, job.weight_kg / max(van.payload_kg, 1.0))
                 obs[p + 7] = 1.0 if job.priority == "urgent" else 0.0
                 obs[p + 8] = 1.0 if job.divisible else 0.0
                 h_idx = hub_map.get(job.pickup_key, 0)
                 if 0 <= h_idx < 3:
                     obs[p + 9 + h_idx] = 1.0
-                obs[p + 12] = np.clip((best_other_t - finish_t) / 60.0, -1.0, 1.0)
+                adv_norm = (best_other_t - finish_t) / 60.0
+                obs[p + 12] = -1.0 if adv_norm < -1.0 else (1.0 if adv_norm > 1.0 else adv_norm)
             p += 13
 
         # 5. Chargers block (9 * M = 36)
@@ -462,7 +578,7 @@ class FleetEnv(gym.Env):
 
                 obs[p] = 1.0
                 obs[p + 1] = min(2.0, t_c / 60.0)
-                obs[p + 2] = np.clip(soc_arr, -1.0, 1.0)
+                obs[p + 2] = -1.0 if soc_arr < -1.0 else (1.0 if soc_arr > 1.0 else soc_arr)
                 obs[p + 3] = free_p / total_p
                 obs[p + 4] = min(2.0, q_len / 5.0)
                 obs[p + 5] = min(2.0, est_wait / 60.0)
@@ -477,7 +593,8 @@ class FleetEnv(gym.Env):
         n_done = sum(1 for j in active_jobs if j.status in ("DONE", "LATE_DONE"))
         n_idle = sum(1 for v in self.sim.vans.values() if v.state in ("IDLE", "WAITING"))
         n_busy = len(self.sim.vans) - n_idle
-        mean_soc = float(np.mean([v.soc for v in self.sim.vans.values()])) if self.sim.vans else 0.0
+        n_vans = max(1, len(self.sim.vans))
+        mean_soc = sum(v.soc for v in self.sim.vans.values()) / n_vans if self.sim.vans else 0.0
         total_plugs = sum(len(c.plugs) for c in self.sim.chargers.values())
         busy_plugs = sum(1 for c in self.sim.chargers.values() for pl in c.plugs if pl.occupied_by is not None)
         total_cost = sum(v.cost_inr for v in self.sim.vans.values())
@@ -489,31 +606,87 @@ class FleetEnv(gym.Env):
         obs[p + 4] = mean_soc
         obs[p + 5] = busy_plugs / max(1, total_plugs)
         obs[p + 6] = min(2.0, total_cost / 5000.0)
-        obs[p + 7] = np.clip((day_len - self.sim.t) / day_len, 0.0, 1.0)
+        rem_frac = (day_len - self.sim.t) / day_len
+        obs[p + 7] = 0.0 if rem_frac < 0.0 else (1.0 if rem_frac > 1.0 else rem_frac)
+
+        if self.cfg.env.obs_mode == "v2_extended":
+            p += 8
+            # §6.4 optional features: next-2h tariff (min/mean), pending urgent/normal counts, van dist to home hub, remaining day, candidate time-to-latest-start
+            t_p1 = price_per_kwh(self.sim.t + 60.0, "AC", self.cfg.tariff) / 12.0
+            t_p2 = price_per_kwh(self.sim.t + 120.0, "AC", self.cfg.tariff) / 12.0
+            pend_urgent = sum(1 for j in active_jobs if j.status == "PENDING" and j.priority == "urgent")
+            pend_normal = max(0, n_pending - pend_urgent)
+            d_home = self.geo.dist(van.node_key, van.home_hub_key) / 25.0
+            obs[p] = min(2.0, t_p1)
+            obs[p + 1] = min(2.0, t_p2)
+            obs[p + 2] = min(2.0, pend_urgent / 20.0)
+            obs[p + 3] = min(2.0, pend_normal / 40.0)
+            obs[p + 4] = min(2.0, d_home)
+            obs[p + 5] = obs[p - 1]
+            p += 6
+            for job in self.cand_jobs:
+                if job is not None:
+                    d2_est = self.geo.time(job.pickup_key, job.drop_key)
+                    latest_start = job.deadline - (self.cfg.operating_day.pickup_load_min + d2_est + job.service_time)
+                    lts_norm = (latest_start - self.sim.t) / 180.0
+                    obs[p] = -1.0 if lts_norm < -1.0 else (1.0 if lts_norm > 1.0 else lts_norm)
+                p += 1
 
         return obs
+
+    @staticmethod
+    def late_delivery_reward_v2(lateness_min: float, rw: Any) -> float:
+        """Strictly below on-time delivery value and strictly negative/monotonically decreasing in lateness."""
+        base_credit = float(rw.delivery_value_inr) * float(rw.late_fraction)
+        penalty = min(float(rw.late_cap_inr), float(rw.late_base_inr) + float(rw.late_per_min_inr) * max(0.0, float(lateness_min)))
+        return float(base_credit - penalty)
 
     def _compute_reward(self, deltas: Dict[str, Any], terminated: bool) -> float:
         assert self.sim is not None
         rw = self.cfg.reward
 
-        deliv = deltas["on_time_deliveries"] * rw.on_time_delivery + deltas["urgent_on_time"] * rw.urgent_on_time_bonus
-        for lateness in deltas["late_lateness_list"]:
-            deliv += max(rw.late_floor, rw.late_delivery_base - rw.late_per_minute * lateness)
+        if rw.mode == "v2_inr":
+            deliv = (
+                deltas["on_time_deliveries"] * rw.delivery_value_inr
+                + deltas["urgent_on_time"] * rw.urgent_on_time_bonus_inr
+            )
+            for lateness in deltas["late_lateness_list"]:
+                deliv += self.late_delivery_reward_v2(lateness, rw)
 
-        failed = deltas["failed_jobs"] * rw.failed_job_penalty
-        e_cost = deltas["energy_cost_inr"] * rw.energy_cost_per_inr + deltas["peak_unneeded_charges"] * rw.peak_unneeded_charge_penalty
-        e_used = deltas["energy_used_kwh"] * rw.energy_used_per_kwh
-        queue = deltas["queue_minutes"] * rw.queue_per_minute
-        idle_wait = deltas["idle_wait_minutes"] * rw.idle_wait_per_minute
-        stress = deltas["stress_added"] * rw.stress_per_unit
-        forced = deltas["forced_charges"] * rw.forced_charge_penalty + deltas["strandings"] * rw.stranding_penalty
+            failed = deltas["failed_jobs"] * rw.failed_job_penalty_inr
+            e_cost = deltas["energy_cost_inr"] * rw.energy_cost_per_inr
+            e_used = deltas["energy_used_kwh"] * rw.sustainability_kwh_weight
+            queue = deltas["queue_minutes"] * rw.queue_per_min_inr
+            idle_wait = deltas["idle_wait_minutes"] * rw.idle_wait_per_min_inr
+            stress = deltas["stress_added"] * rw.stress_per_unit_inr
+            forced = deltas["forced_charges"] * rw.forced_charge_penalty_inr + deltas["strandings"] * rw.stranding_penalty_inr
 
-        term_r = 0.0
-        if terminated and self.sim.vans:
-            mean_soc_pct = float(np.mean([v.soc for v in self.sim.vans.values()])) * 100.0
-            if mean_soc_pct > 50.0:
-                term_r = min(rw.terminal_soc_bonus_max, rw.terminal_soc_bonus_per_pct * (mean_soc_pct - 50.0))
+            term_r = 0.0
+            if terminated and self.sim.vans:
+                mean_soc_pct = float(np.mean([v.soc for v in self.sim.vans.values()])) * 100.0
+                if mean_soc_pct > 50.0:
+                    term_r = min(
+                        rw.terminal_soc_bonus_max_inr,
+                        rw.terminal_soc_bonus_per_pct_inr * (mean_soc_pct - 50.0),
+                    )
+        else:
+            deliv = deltas["on_time_deliveries"] * rw.on_time_delivery + deltas["urgent_on_time"] * rw.urgent_on_time_bonus
+            for lateness in deltas["late_lateness_list"]:
+                deliv += max(rw.late_floor, rw.late_delivery_base - rw.late_per_minute * lateness)
+
+            failed = deltas["failed_jobs"] * rw.failed_job_penalty
+            e_cost = deltas["energy_cost_inr"] * rw.energy_cost_per_inr + deltas["peak_unneeded_charges"] * rw.peak_unneeded_charge_penalty
+            e_used = deltas["energy_used_kwh"] * rw.energy_used_per_kwh
+            queue = deltas["queue_minutes"] * rw.queue_per_minute
+            idle_wait = deltas["idle_wait_minutes"] * rw.idle_wait_per_minute
+            stress = deltas["stress_added"] * rw.stress_per_unit
+            forced = deltas["forced_charges"] * rw.forced_charge_penalty + deltas["strandings"] * rw.stranding_penalty
+
+            term_r = 0.0
+            if terminated and self.sim.vans:
+                mean_soc_pct = float(np.mean([v.soc for v in self.sim.vans.values()])) * 100.0
+                if mean_soc_pct > 50.0:
+                    term_r = min(rw.terminal_soc_bonus_max, rw.terminal_soc_bonus_per_pct * (mean_soc_pct - 50.0))
 
         self._ep_reward_components["delivery"] += deliv
         self._ep_reward_components["failed"] += failed
@@ -593,10 +766,15 @@ class FleetEnv(gym.Env):
             )
             self.sim.apply_decision(vid, "job", j1.id, reason=reason)
 
+        prev_t = self.sim.t
         next_vid = self.sim.run_until_decision()
+        dt_decision = max(0.0, self.sim.t - prev_t)
+        self._decision_dts.append(dt_decision)
         terminated = next_vid is None or self.sim.done
         deltas = self.sim.pop_step_deltas()
         reward = self._compute_reward(deltas, terminated)
+        if self.cfg.env.time_scale_gamma_per_min is not None and dt_decision > 0.0:
+            reward *= float(self.cfg.env.time_scale_gamma_per_min) ** dt_decision
 
         if terminated:
             obs = np.zeros(self.obs_dim, dtype=np.float32)
@@ -606,7 +784,11 @@ class FleetEnv(gym.Env):
                 reward,
                 True,
                 False,
-                {"kpis": self.sim.get_kpis(), "reward_components": dict(self._ep_reward_components)},
+                {
+                    "kpis": self.sim.get_kpis(),
+                    "reward_components": dict(self._ep_reward_components),
+                    "decision_dt_mean_min": round(float(sum(self._decision_dts) / max(1, len(self._decision_dts))), 3),
+                },
             )
 
         self._refresh_candidates()

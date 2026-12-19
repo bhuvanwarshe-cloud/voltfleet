@@ -1,9 +1,9 @@
-"""Charging curve, time-of-use electricity tariff, and charger plug/queue logic."""
+"""Charging curve v2, time-of-use electricity tariff, demand charges, and site-cap logic."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Tuple
+from typing import Optional, Tuple
 
 from voltfleet.sim.config import ChargingConfig, StressConfig, TariffConfig
 from voltfleet.sim.energy import dc_fast_stress, high_soc_stress
@@ -11,9 +11,6 @@ from voltfleet.sim.energy import dc_fast_stress, high_soc_stress
 
 def price_per_kwh(t_min: float, plug_type: str, tariff: TariffConfig) -> float:
     """Time-of-use electricity price in INR/kWh at minute t_min (from 06:00)."""
-    # t_min in [0, 720): 06:00 - 18:00 (day)
-    # t_min in [720, 960): 18:00 - 22:00 (evening peak)
-    # outside [0, 960): 22:00 - 06:00 (night)
     t_mod = t_min % 1440.0
     if 0.0 <= t_mod < 720.0:
         base = tariff.day_inr_per_kwh
@@ -31,15 +28,26 @@ def effective_charge_power_kw(
     soc: float,
     max_power_kw: float,
     charging_cfg: ChargingConfig,
+    taper_start_soc: Optional[float] = None,
+    taper_end_power_frac: Optional[float] = None,
 ) -> float:
-    """Constant power up to taper_start_soc (80%), then linear taper to 25% at 100% SoC."""
-    if soc <= charging_cfg.taper_start_soc:
+    """Constant power up to taper_start_soc (default 80%), then linear taper to end frac at 100% SoC."""
+    t_start = charging_cfg.taper_start_soc if taper_start_soc is None else float(taper_start_soc)
+    t_end = charging_cfg.taper_end_power_frac if taper_end_power_frac is None else float(taper_end_power_frac)
+    if soc <= t_start:
         return float(max_power_kw)
     if soc >= 1.0:
-        return float(max_power_kw * charging_cfg.taper_end_power_frac)
-    frac = (soc - charging_cfg.taper_start_soc) / max(1e-6, 1.0 - charging_cfg.taper_start_soc)
-    mult = 1.0 - frac * (1.0 - charging_cfg.taper_end_power_frac)
+        return float(max_power_kw * t_end)
+    frac = (soc - t_start) / max(1e-6, 1.0 - t_start)
+    mult = 1.0 - frac * (1.0 - t_end)
     return float(max_power_kw * mult)
+
+
+def compute_site_demand_charge_inr(peak_site_kw: float, tariff: TariffConfig) -> float:
+    """Optional monthly/daily pro-rated demand charge on peak concurrent station load (off by default)."""
+    if not tariff.demand_charge_enabled or peak_site_kw <= 0.0:
+        return 0.0
+    return float(peak_site_kw * tariff.demand_charge_inr_per_kw)
 
 
 @dataclass
@@ -67,10 +75,15 @@ def simulate_charging_session(
     charging_cfg: ChargingConfig,
     stress_cfg: StressConfig,
     max_end_t_min: float = 960.0,
+    site_available_kw: Optional[float] = None,
+    taper_start_soc: Optional[float] = None,
+    taper_end_power_frac: Optional[float] = None,
 ) -> ChargeSessionResult:
     """Integrate a charging session in 1-minute steps up to target_soc or max_end_t_min."""
     van_limit = van_max_dc_kw if plug_type.upper() == "DC" else van_max_ac_kw
     max_power_kw = min(plug_kw, van_limit)
+    if site_available_kw is not None:
+        max_power_kw = min(max_power_kw, max(0.0, float(site_available_kw)))
     target_energy = min(usable_capacity_kwh, usable_capacity_kwh * target_soc)
 
     if max_power_kw <= 0.0 or start_energy_kwh >= target_energy - 1e-9 or start_t_min >= max_end_t_min:
@@ -94,11 +107,16 @@ def simulate_charging_session(
     minutes_above_90 = 0.0
     kwh_dc_above_1c = 0.0
 
-    # Integrate in 1-minute steps (or fractional last step if capped by max_end_t_min)
     while energy < target_energy - 1e-9 and t < max_end_t_min - 1e-9:
         dt = min(1.0, max_end_t_min - t)
         soc = energy / usable_capacity_kwh
-        p_kw = effective_charge_power_kw(soc, max_power_kw, charging_cfg)
+        p_kw = effective_charge_power_kw(
+            soc,
+            max_power_kw,
+            charging_cfg,
+            taper_start_soc=taper_start_soc,
+            taper_end_power_frac=taper_end_power_frac,
+        )
         max_kwh_step = p_kw * (dt / 60.0)
         needed_kwh = target_energy - energy
         if needed_kwh < max_kwh_step:
@@ -149,6 +167,9 @@ def estimate_charge_minutes_and_cost(
     tariff: TariffConfig,
     charging_cfg: ChargingConfig,
     stress_cfg: StressConfig,
+    site_available_kw: Optional[float] = None,
+    taper_start_soc: Optional[float] = None,
+    taper_end_power_frac: Optional[float] = None,
 ) -> Tuple[float, float]:
     """Quick helper returning (duration_min, cost_inr) without end-of-day cutoff."""
     res = simulate_charging_session(
@@ -164,5 +185,8 @@ def estimate_charge_minutes_and_cost(
         charging_cfg=charging_cfg,
         stress_cfg=stress_cfg,
         max_end_t_min=start_t_min + 1440.0,
+        site_available_kw=site_available_kw,
+        taper_start_soc=taper_start_soc,
+        taper_end_power_frac=taper_end_power_frac,
     )
     return res.duration_min, res.cost_inr

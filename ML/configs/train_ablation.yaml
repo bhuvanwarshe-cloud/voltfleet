@@ -1,0 +1,37 @@
+# Fast 50k-step matched ablation benchmark across balanced+disrupted Nagpur fleet scenarios.
+ppo:
+  n_envs: 1
+  n_steps: 1024
+  batch_size: 512
+  n_epochs: 10
+  gamma: 0.99
+  gae_lambda: 0.95
+  clip_range: 0.2
+  ent_coef: 0.01
+  lr_start: 0.0003
+  lr_end: 0.00005
+  vf_coef: 0.5
+  max_grad_norm: 0.5
+  target_kl: 0.03
+  net_arch_pi: [256, 256]
+  net_arch_vf: [256, 256]
+  eval_freq: 15000
+  n_eval_episodes: 15
+
+quick:
+  name: "ablation_stage"
+  timesteps: 30000
+  num_vans_range: [4, 8]
+  num_jobs_range: [18, 42]
+  num_chargers: 6
+  traffic_variation: true
+  disruption_prob: 0.25
+
+stages:
+  - name: "ablation_stage"
+    timesteps: 30000
+    num_vans_range: [4, 8]
+    num_jobs_range: [18, 42]
+    num_chargers: 6
+    traffic_variation: true
+    disruption_prob: 0.25

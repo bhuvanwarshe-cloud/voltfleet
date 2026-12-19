@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import os
 import platform
@@ -24,6 +25,9 @@ from stable_baselines3.common.monitor import Monitor
 from stable_baselines3.common.vec_env import DummyVecEnv, SubprocVecEnv, VecNormalize
 
 from voltfleet.env.fleet_env import FleetEnv
+from voltfleet.planners.nearest import NearestPlanner
+from voltfleet.planners.rolling_horizon import RollingHorizonPlanner
+from voltfleet.rl.encoders import DeepSetsFleetExtractor
 from voltfleet.sim.config import load_config
 from voltfleet.sim.geo import NagpurGeo
 
@@ -51,10 +55,14 @@ def make_env_fn(
     num_chargers: int,
     traffic_variation: bool,
     disruption_prob: float,
+    env_overrides: Optional[Dict[str, Any]] = None,
 ) -> Callable[[], ActionMasker]:
     def _init() -> ActionMasker:
+        cfg = load_config(config_path)
+        if env_overrides:
+            cfg.env = cfg.env.model_copy(update=env_overrides)
         env = FleetEnv(
-            config_path=config_path,
+            cfg=cfg,
             data_dir=data_dir,
             seed_range=seed_range,
             num_vans_range=num_vans_range,
@@ -71,7 +79,7 @@ def make_env_fn(
 
 
 class VoltFleetEvalCallback(BaseCallback):
-    """Evaluates policy on held-out validation seeds and saves best by raw KPI composite."""
+    """Evaluates policy on held-out validation seeds and saves best by normalized KPI composite."""
 
     def __init__(
         self,
@@ -80,6 +88,7 @@ class VoltFleetEvalCallback(BaseCallback):
         save_dir: Path,
         eval_freq: int = 25000,
         val_seeds: Optional[List[int]] = None,
+        cost_weight: float = 0.15,
         verbose: int = 1,
     ) -> None:
         super().__init__(verbose)
@@ -88,8 +97,23 @@ class VoltFleetEvalCallback(BaseCallback):
         self.save_dir = save_dir
         self.eval_freq = eval_freq
         self.val_seeds = val_seeds or list(range(10000, 10020))
+        self.cost_weight = cost_weight
         self.best_composite = -float("inf")
         self._last_eval = 0
+
+        # Precompute Nearest baseline cost on the exact validation seeds for normalized selection
+        nearest = NearestPlanner()
+        nearest_costs: List[float] = []
+        for s in self.val_seeds:
+            obs, _ = self.eval_env.reset(seed=s)
+            done = False
+            while not done:
+                mask = self.eval_env.action_masks()
+                act = nearest.act(obs, mask, self.eval_env)
+                obs, _, term, trunc, info = self.eval_env.step(act)
+                done = term or trunc
+            nearest_costs.append(float(info["kpis"]["energy_cost_inr"]))
+        self.nearest_mean_cost = float(np.mean(nearest_costs)) if nearest_costs else 1000.0
 
     def _on_step(self) -> bool:
         if (self.num_timesteps - self._last_eval) < self.eval_freq:
@@ -128,12 +152,14 @@ class VoltFleetEvalCallback(BaseCallback):
         total_strand = float(np.sum([k["strandings"] for k in kpis_list]))
         mean_ret = float(np.mean(ep_returns))
 
-        # Composite KPI: on_time_rate - normalized_cost, hard constraint 0 strandings
-        composite = mean_ot - (mean_cost / 5000.0) if total_strand == 0.0 else -999.0
+        # Normalized composite KPI relative to Nearest cost on identical validation seeds
+        cost_ratio = mean_cost / max(self.nearest_mean_cost, 1.0)
+        composite = mean_ot - self.cost_weight * cost_ratio if total_strand == 0.0 else -999.0
 
         self.logger.record("eval/mean_return", mean_ret)
         self.logger.record("eval/on_time_rate", mean_ot)
         self.logger.record("eval/energy_cost_inr", mean_cost)
+        self.logger.record("eval/cost_ratio_vs_nearest", cost_ratio)
         self.logger.record("eval/queue_minutes", mean_q)
         self.logger.record("eval/battery_stress", mean_stress)
         self.logger.record("eval/forced_charges", mean_forced)
@@ -143,6 +169,23 @@ class VoltFleetEvalCallback(BaseCallback):
             for rkey in rc_list[0]:
                 self.logger.record(f"reward/{rkey}", float(np.mean([rc[rkey] for rc in rc_list])))
 
+        hist_path = self.save_dir / "eval_history.csv"
+        write_hdr = not hist_path.exists()
+        with hist_path.open("a", encoding="utf-8", newline="") as f:
+            writer = csv.writer(f)
+            if write_hdr:
+                writer.writerow(["timesteps", "on_time_rate", "energy_cost_inr", "cost_ratio", "mean_return", "forced_charges", "strandings", "composite"])
+            writer.writerow([
+                self.num_timesteps,
+                round(mean_ot, 5),
+                round(mean_cost, 2),
+                round(cost_ratio, 4),
+                round(mean_ret, 3),
+                round(mean_forced, 3),
+                int(total_strand),
+                round(composite, 5),
+            ])
+
         if composite > self.best_composite:
             self.best_composite = composite
             self.model.save(self.save_dir / "best_model.zip")
@@ -150,9 +193,60 @@ class VoltFleetEvalCallback(BaseCallback):
             if self.verbose:
                 print(
                     f"[Eval @ {self.num_timesteps}] New best composite={composite:.4f} "
-                    f"(on_time={mean_ot*100:.1f}%, cost={mean_cost:.1f} INR, strand={total_strand:.0f})"
+                    f"(on_time={mean_ot*100:.1f}%, cost={mean_cost:.1f} INR, ratio={cost_ratio:.2f}x, strand={total_strand:.0f})"
                 )
         return True
+
+
+def _warm_start_bc_from_teacher(
+    model: MaskablePPO,
+    vec_env: VecNormalize,
+    teacher_env: FleetEnv,
+    n_episodes: int = 30,
+    epochs: int = 8,
+    lr: float = 3e-4,
+) -> None:
+    """Behavior-clone RollingHorizonPlanner onto MaskablePPO policy before PPO fine-tuning."""
+    teacher = RollingHorizonPlanner(oracle=False)
+    obs_list: List[np.ndarray] = []
+    mask_list: List[np.ndarray] = []
+    act_list: List[int] = []
+    for s in range(5000, 5000 + n_episodes):
+        obs, _ = teacher_env.reset(seed=s)
+        done = False
+        while not done:
+            mask = teacher_env.action_masks()
+            act = teacher.act(obs, mask, teacher_env)
+            obs_list.append(obs.copy())
+            mask_list.append(mask.copy())
+            act_list.append(act)
+            obs, _, term, trunc, _ = teacher_env.step(act)
+            done = term or trunc
+
+    obs_arr = np.asarray(obs_list, dtype=np.float32)
+    vec_env.obs_rms.update(obs_arr)
+    norm_obs = np.clip(
+        (obs_arr - vec_env.obs_rms.mean) / np.sqrt(vec_env.obs_rms.var + 1e-8),
+        -vec_env.clip_obs,
+        vec_env.clip_obs,
+    ).astype(np.float32)
+
+    policy = model.policy
+    policy.train()
+    opt = torch.optim.Adam(policy.parameters(), lr=lr)
+    obs_t = torch.as_tensor(norm_obs, dtype=torch.float32)
+    mask_t = torch.as_tensor(np.asarray(mask_list, dtype=bool), dtype=torch.bool)
+    act_t = torch.as_tensor(np.asarray(act_list, dtype=np.int64), dtype=torch.long)
+
+    for _ in range(epochs):
+        opt.zero_grad()
+        dist = policy.get_distribution(obs_t, action_masks=mask_t)
+        loss = -dist.log_prob(act_t).mean() - 0.01 * dist.entropy().mean()
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(policy.parameters(), 0.5)
+        opt.step()
+    policy.eval()
+    print(f"[Warm-start BC] Pretrained policy on {len(act_list)} RollingHorizon teacher transitions.")
 
 
 def _save_run_metadata(run_dir: Path, cfg_path: str, stages_path: str, seed: int) -> None:
@@ -160,6 +254,10 @@ def _save_run_metadata(run_dir: Path, cfg_path: str, stages_path: str, seed: int
         git_hash = subprocess.check_output(["git", "rev-parse", "HEAD"], stderr=subprocess.DEVNULL).decode().strip()
     except Exception:
         git_hash = "unknown"
+
+    import gymnasium
+    import sb3_contrib
+    import stable_baselines3
 
     meta = {
         "timestamp": datetime.now().isoformat(),
@@ -169,6 +267,9 @@ def _save_run_metadata(run_dir: Path, cfg_path: str, stages_path: str, seed: int
         "git_hash": git_hash,
         "torch": torch.__version__,
         "numpy": np.__version__,
+        "gymnasium": gymnasium.__version__,
+        "stable_baselines3": stable_baselines3.__version__,
+        "sb3_contrib": sb3_contrib.__version__,
     }
     with (run_dir / "metadata.json").open("w", encoding="utf-8") as f:
         json.dump(meta, f, indent=2)
@@ -189,6 +290,14 @@ def train(
     resume_vecnorm: Optional[Path] = None,
     n_envs_override: Optional[int] = None,
     max_stages: Optional[int] = None,
+    warm_start_bc: bool = False,
+    use_deepsets: bool = False,
+    allow_split: bool = True,
+    allow_ctd: bool = True,
+    allow_dual_charge_levels: bool = True,
+    decision_tick_minutes: Optional[float] = None,
+    time_scale_gamma_per_min: Optional[float] = None,
+    extended_obs: bool = False,
 ) -> Path:
     np.random.seed(seed)
     torch.manual_seed(seed)
@@ -208,7 +317,16 @@ def train(
         stages = stages[:max_stages]
 
     n_envs = n_envs_override or int(ppo_cfg["n_envs"])
+    env_overrides: Dict[str, Any] = {
+        "allow_split_actions": allow_split,
+        "allow_ctd_actions": allow_ctd,
+        "allow_dual_charge_levels": allow_dual_charge_levels,
+        "decision_tick_minutes": decision_tick_minutes,
+        "time_scale_gamma_per_min": time_scale_gamma_per_min,
+        "obs_mode": "v2_extended" if extended_obs else "v1_409",
+    }
     cfg = load_config(config_path)
+    cfg.env = cfg.env.model_copy(update=env_overrides)
     geo = NagpurGeo(data_dir)
 
     model: Optional[MaskablePPO] = None
@@ -232,6 +350,7 @@ def train(
                 num_chargers=int(stage["num_chargers"]),
                 traffic_variation=bool(stage["traffic_variation"]),
                 disruption_prob=float(stage["disruption_prob"]),
+                env_overrides=env_overrides,
             )
             for i in range(n_envs)
         ]
@@ -257,6 +376,15 @@ def train(
                 print(f"Resuming model from {resume_model}")
                 model = MaskablePPO.load(str(resume_model), env=vec_env, device="cpu")
             else:
+                policy_kwargs: Dict[str, Any] = {
+                    "net_arch": dict(
+                        pi=list(ppo_cfg["net_arch_pi"]),
+                        vf=list(ppo_cfg["net_arch_vf"]),
+                    ),
+                    "activation_fn": torch.nn.Tanh,
+                }
+                if use_deepsets:
+                    policy_kwargs["features_extractor_class"] = DeepSetsFleetExtractor
                 model = MaskablePPO(
                     "MlpPolicy",
                     vec_env,
@@ -271,18 +399,24 @@ def train(
                     vf_coef=float(ppo_cfg["vf_coef"]),
                     max_grad_norm=float(ppo_cfg["max_grad_norm"]),
                     target_kl=float(ppo_cfg["target_kl"]),
-                    policy_kwargs={
-                        "net_arch": dict(
-                            pi=list(ppo_cfg["net_arch_pi"]),
-                            vf=list(ppo_cfg["net_arch_vf"]),
-                        ),
-                        "activation_fn": torch.nn.Tanh,
-                    },
+                    policy_kwargs=policy_kwargs,
                     tensorboard_log=str(run_dir / "tb"),
                     seed=seed,
                     verbose=1,
                     device="cpu",
                 )
+                if warm_start_bc:
+                    bc_env = FleetEnv(
+                        cfg=cfg,
+                        geo=geo,
+                        seed_range=(5000, 5100),
+                        num_vans_range=tuple(stage["num_vans_range"]),
+                        num_jobs_range=tuple(stage["num_jobs_range"]),
+                        num_chargers=int(stage["num_chargers"]),
+                        traffic_variation=bool(stage["traffic_variation"]),
+                        disruption_prob=float(stage["disruption_prob"]),
+                    )
+                    _warm_start_bc_from_teacher(model, vec_env, bc_env)
         else:
             model.set_env(vec_env)
 
@@ -354,6 +488,14 @@ def main() -> None:
     parser.add_argument("--resume-vecnorm", type=Path, default=None)
     parser.add_argument("--n-envs", type=int, default=None)
     parser.add_argument("--max-stages", type=int, default=None)
+    parser.add_argument("--warm-start-bc", action="store_true", help="Pretrain PPO via BC from RollingHorizonPlanner")
+    parser.add_argument("--deepsets", action="store_true", help="Use permutation-invariant DeepSets fleet encoder")
+    parser.add_argument("--no-split", action="store_true", help="Ablation: disable RL split actions")
+    parser.add_argument("--no-ctd", action="store_true", help="Ablation: disable charge-then-deliver actions")
+    parser.add_argument("--single-charge-level", action="store_true", help="Ablation: disable dual 55%/85% target split")
+    parser.add_argument("--decision-tick", type=float, default=None, help="Fixed decision tick minutes (e.g. 3 or 5)")
+    parser.add_argument("--time-scale-gamma", type=float, default=None, help="Per-minute continuous reward discount factor")
+    parser.add_argument("--extended-obs", action="store_true", help="Enable v2_extended observation block")
     args = parser.parse_args()
 
     train(
@@ -367,6 +509,14 @@ def main() -> None:
         resume_vecnorm=args.resume_vecnorm,
         n_envs_override=args.n_envs,
         max_stages=args.max_stages,
+        warm_start_bc=args.warm_start_bc,
+        use_deepsets=args.deepsets,
+        allow_split=not args.no_split,
+        allow_ctd=not args.no_ctd,
+        allow_dual_charge_levels=not args.single_charge_level,
+        decision_tick_minutes=args.decision_tick,
+        time_scale_gamma_per_min=args.time_scale_gamma,
+        extended_obs=args.extended_obs,
     )
 
 

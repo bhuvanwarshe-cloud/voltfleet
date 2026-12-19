@@ -46,7 +46,11 @@
 </head>
 <body>
   <header>
-    <div><strong>VoltFleet</strong> — Live Central AI Fleet Game <span class="badge">SIMULATED DATA</span></div>
+    <div>
+      <strong>VoltFleet</strong> — Live Central AI Fleet Game
+      <span class="badge">SIMULATED / ASSUMED</span>
+      <span class="badge" id="geoBadge" style="background:#334155;color:#e2e8f0;">GEO: ...</span>
+    </div>
     <div style="display:flex; gap:10px; align-items:center;">
       <span id="aiStatus" style="font-size:12px; color:#94a3b8;">Checking AI...</span>
       <span class="clock-pill" id="simClock">06:00 AM</span>
@@ -103,6 +107,13 @@
         Main learning: Trial-and-Error PPO RL.<br/>
         Production feedback: loading stats...
       </div>
+
+      <h3>4. Policy Comparison &amp; CSV Import</h3>
+      <button class="secondary" onclick="compareAllPolicies()">Compare All Policies (Side-by-Side)</button>
+      <div class="card" id="compareBox" style="font-size:11px;">Run side-by-side comparison on current seed.</div>
+      <label>Import Orders CSV (file or paste)</label>
+      <input type="file" id="csvFile" accept=".csv" onchange="loadCsvFile(event)" />
+      <button class="secondary" onclick="importCsvAndPreview()">Import CSV &amp; Preview Plan</button>
     </div>
 
     <div id="map"></div>
@@ -116,6 +127,11 @@
 
       <h3>Vehicle Journey &amp; Prediction</h3>
       <div class="card" id="vehicleDetail">Start the simulation or preview a plan to inspect vehicles.</div>
+
+      <h3>Driver Mobile View (Simulated Driver App)</h3>
+      <div class="card" id="driverMobileView" style="border-color:#0284c7;">
+        <div class="muted">Select any vehicle above or dispatch a plan to preview the driver's mobile instructions, stop custody, SoC &amp; shift status.</div>
+      </div>
 
       <h3>Live Activity Feed</h3>
       <div class="card" id="eventLog" style="max-height:220px; overflow-y:auto;"></div>
@@ -133,7 +149,15 @@
 
     async function init() {
       const h = await (await fetch('/health')).json();
-      document.getElementById('aiStatus').textContent = h.model_loaded ? 'Central PPO Ready' : 'PPO Not Loaded';
+      document.getElementById('aiStatus').textContent =
+        (h.model_loaded ? 'Central PPO Ready' : 'PPO Not Loaded') +
+        ` | ${h.energy_mode || 'physics'} | traffic: ${h.traffic_source || 'assumed'}`;
+      const gb = document.getElementById('geoBadge');
+      if (gb) {
+        gb.textContent = h.approximate_geography ? 'APPROXIMATE GEOGRAPHY (fallback)' : `GEO: ${h.geo_mode}`;
+        gb.style.background = h.approximate_geography ? '#b45309' : '#15803d';
+        gb.style.color = '#fff';
+      }
       const places = await (await fetch('/places')).json();
       places.hubs.forEach(hub => L.marker([hub.lat, hub.lon]).addTo(map).bindPopup(`<b>${hub.id}: ${hub.name}</b>`));
       renderKPIs({});
@@ -152,11 +176,11 @@
 
     function renderKPIs(k) {
       const items = [
-        ['On-Time', ((k.on_time_rate || 0) * 100).toFixed(0) + '%'],
-        ['Cost', '₹' + (k.energy_cost_inr || 0).toFixed(0)],
-        ['Energy', (k.total_energy_kwh || 0).toFixed(1) + ' kWh'],
-        ['Queue', (k.charger_queue_minutes || 0).toFixed(0) + 'm'],
-        ['Done', `${k.done_jobs || 0}/${k.total_jobs || 0}`],
+        ['On-Time (pred)', ((k.on_time_rate || 0) * 100).toFixed(0) + '%'],
+        ['Cost (INR)', '₹' + (k.energy_cost_inr || 0).toFixed(0)],
+        ['kWh / Del', (k.kwh_per_delivery || 0).toFixed(2)],
+        ['Plug Util', ((k.plug_utilization || 0) * 100).toFixed(0) + '%'],
+        ['Chg Eff (assumed)', '92%'],
         ['Strandings', k.strandings || 0],
       ];
       document.getElementById('kpiGrid').innerHTML = items.map(([l, v]) =>
@@ -267,6 +291,36 @@
       vehicleDetail.innerHTML = `<b>${v.id}</b> [${v.state}] — ${v.soc_pct}% (${v.energy_kwh}/${v.usable_capacity_kwh} kWh)<br>
         Remaining route: ${v.leg_remaining_km} km | Expected free: ${v.predicted_free_clock} (${v.predicted_end_soc_pct}% SoC)<br>
         <ul>${hist || '<li>Standing by</li>'}</ul>`;
+      renderDriverMobile(vid);
+    }
+
+    function renderDriverMobile(vid) {
+      const box = document.getElementById('driverMobileView');
+      if (!box) return;
+      const v = latestState?.vehicles.find(x => x.id === vid);
+      const vp = currentPlan?.vehicle_plans?.find(x => x.van_id === vid);
+      if (v) {
+        const stop = v.current_job_id ? `Delivering Job ${v.current_job_id}` : (v.target_charger_id ? `Routing to Charger ${v.target_charger_id}` : 'Standby at Hub');
+        box.innerHTML = `
+          <div style="display:flex;justify-content:space-between;align-items:center;">
+            <b>📱 Driver ${v.id} (${v.van_type})</b>
+            <span class="pill-minor">SIMULATED TELEMETRY</span>
+          </div>
+          <div style="margin-top:4px;"><b>Next Stop:</b> ${stop}</div>
+          <div><b>Battery:</b> ${v.soc_pct}% (${v.energy_kwh} kWh) | <b>Cargo:</b> ${v.current_payload_kg}/${v.payload_capacity_kg} kg</div>
+          <div class="muted">Rem: ${v.leg_remaining_km} km | Pred Free: ${v.predicted_free_clock} (${v.predicted_end_soc_pct}% SoC)</div>
+        `;
+      } else if (vp) {
+        const steps = (vp.steps || []).map((s, i) => `<li><b>${i + 1}.</b> ${s.kind === 'charger' ? '⚡ Charge' : '📦 Deliver'} ${s.target_id} (${s.start_clock}→${s.end_clock || '—'})</li>`).join('');
+        box.innerHTML = `
+          <div style="display:flex;justify-content:space-between;align-items:center;">
+            <b>📱 Driver ${vp.van_id} (${vp.van_type})</b>
+            <span class="pill-minor">PREDICTED MANIFEST</span>
+          </div>
+          <div class="muted">${vp.total_distance_km} km | ₹${vp.total_cost_inr} | ${vp.start_soc_pct}% → ${vp.end_soc_pct}%</div>
+          <ul style="margin:4px 0 0 16px;padding:0;">${steps || '<li>No stops assigned</li>'}</ul>
+        `;
+      }
     }
 
     function updatePlanButtons() {
@@ -327,7 +381,7 @@
             }).join('')
           : '<div class="muted">Standby (no steps)</div>';
 
-        return `<div class="card">
+        return `<div class="card" style="cursor:pointer;" onclick="renderDriverMobile('${vp.van_id}')">
           <div style="display:flex;justify-content:space-between;">
             <b>${vp.van_id} (${vp.van_type})</b>
             <span>${vp.start_soc_pct}% → ${vp.end_soc_pct}%</span>
@@ -336,6 +390,8 @@
           ${stepHtml}
         </div>`;
       }).join('');
+      const firstActive = p.vehicle_plans.find(x => (x.steps || []).length > 0) || p.vehicle_plans[0];
+      if (firstActive) renderDriverMobile(firstActive.van_id);
     }
 
     async function moveStep(vanId, idx, delta) {
@@ -451,6 +507,46 @@
         alert(d.message);
       }
       await refreshFeedbackInfo();
+    }
+
+    let loadedCsvText = '';
+    function loadCsvFile(ev) {
+      const f = ev.target.files?.[0];
+      if (!f) return;
+      const reader = new FileReader();
+      reader.onload = () => { loadedCsvText = String(reader.result || ''); };
+      reader.readAsText(f);
+    }
+
+    async function importCsvAndPreview() {
+      const csvText = loadedCsvText || 'job_id,pickup_hub_idx,drop_node,weight_kg,release_time,deadline,priority,divisible\nCSV01,0,15,80,0,180,urgent,false\nCSV02,1,25,120,0,240,normal,false';
+      const r = await fetch('/orders/import-csv', {
+        method: 'POST', headers: {'Content-Type':'application/json'},
+        body: JSON.stringify({ csv_text: csvText, seed: +seed.value, num_vans: +numVans.value })
+      });
+      const d = await r.json();
+      if (!r.ok) { alert(d.detail); return; }
+      const rp = await fetch('/plans/propose', {
+        method: 'POST', headers: {'Content-Type':'application/json'},
+        body: JSON.stringify({ scenario_id: d.scenario_id })
+      });
+      const p = await rp.json();
+      if (!rp.ok) { alert(p.detail); return; }
+      renderPlanPreview(p);
+    }
+
+    async function compareAllPolicies() {
+      compareBox.textContent = 'Running side-by-side comparison...';
+      const r = await fetch('/compare', {
+        method: 'POST', headers: {'Content-Type':'application/json'},
+        body: JSON.stringify({ seed: +seed.value, num_vans: +numVans.value, num_jobs: +numJobs.value })
+      });
+      const d = await r.json();
+      if (!r.ok) { compareBox.textContent = d.detail; return; }
+      const rows = Object.entries(d.results).map(([pol, v]) =>
+        `<tr><td><b>${pol}</b></td><td>${(v.kpis.on_time_rate*100).toFixed(1)}%</td><td>₹${v.kpis.energy_cost_inr.toFixed(0)}</td><td>${v.kpis.strandings}</td></tr>`
+      ).join('');
+      compareBox.innerHTML = `<table style="width:100%;border-collapse:collapse;"><tr><th align="left">Policy</th><th align="left">OnTime</th><th align="left">Cost</th><th align="left">Strand</th></tr>${rows}</table>`;
     }
 
     init();

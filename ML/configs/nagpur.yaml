@@ -1,7 +1,5 @@
-# VoltFleet Nagpur Configuration (ALL VALUES ARE SIMULATED ASSUMPTIONS)
-
 city:
-  name: "Nagpur"
+  name: Nagpur
   center_lat: 21.1458
   center_lon: 79.0882
   radius_km: 12.0
@@ -9,23 +7,28 @@ city:
   fallback_speed_kmh: 22.0
   customer_points_per_area: 40
   customer_area_radius_km: 1.2
-
+  source: assumed
 operating_day:
-  start_hour: 6       # 06:00 -> t = 0
-  end_hour: 22        # 22:00 -> t = 960
+  start_hour: 6
+  end_hour: 22
   total_minutes: 960
   pickup_load_min: 5.0
   drop_service_min: 5.0
-
-# Fleet assumptions calibrated to typical Indian light commercial EVs
+  rescue_transfer_min: 10.0
+  source: assumed
 fleet:
   min_vans: 3
   max_vans: 15
   default_vans: 12
+  planning_reserve_frac: 0.15
+  uncertainty_k: 0.1
+  uncertainty_fixed_soc: 0.02
+  emergency_margin_frac: 0.03
   safe_reserve_frac: 0.15
-  charge_target_frac: 0.80
+  charge_target_frac: 0.8
   charger_margin_frac: 0.03
-  forced_charge_buffer_frac: 0.10  # forced charge if idle, no feasible job, SoC < reserve + 0.10
+  forced_charge_buffer_frac: 0.1
+  source: assumed
   vehicle_types:
     e-cargo-3w:
       count: 5
@@ -34,6 +37,22 @@ fleet:
       payload_kg: 500.0
       max_dc_kw: 20.0
       max_ac_kw: 3.3
+      curb_mass_kg: 480.0
+      c_rr: 0.03873
+      c_d: 0.55
+      frontal_area_m2: 2.0
+      eta_drive: 0.85
+      eta_regen: 0.0
+      regen_max_kw: 0.0
+      aux_power_kw: 0.18
+      rated_range_km: 110.0
+      max_speed_kmh: 45.0
+      taper_start_soc: 0.8
+      taper_end_power_frac: 0.25
+      accepted_plugs:
+      - AC
+      - DC
+      source: calibrated
     small-e-van:
       count: 5
       battery_kwh: 21.0
@@ -41,76 +60,179 @@ fleet:
       payload_kg: 750.0
       max_dc_kw: 40.0
       max_ac_kw: 7.2
+      curb_mass_kg: 1250.0
+      c_rr: 0.02537
+      c_d: 0.44
+      frontal_area_m2: 2.7
+      eta_drive: 0.88
+      eta_regen: 0.55
+      regen_max_kw: 15.0
+      aux_power_kw: 0.45
+      rated_range_km: 154.0
+      max_speed_kmh: 65.0
+      taper_start_soc: 0.8
+      taper_end_power_frac: 0.25
+      accepted_plugs:
+      - AC
+      - DC
+      source: calibrated
     e-van:
       count: 2
       battery_kwh: 40.0
-      base_kwh_per_km: 0.20
+      base_kwh_per_km: 0.2
       payload_kg: 1000.0
       max_dc_kw: 60.0
       max_ac_kw: 7.2
-
+      curb_mass_kg: 1750.0
+      c_rr: 0.02778
+      c_d: 0.42
+      frontal_area_m2: 3.4
+      eta_drive: 0.88
+      eta_regen: 0.6
+      regen_max_kw: 25.0
+      aux_power_kw: 0.65
+      rated_range_km: 200.0
+      max_speed_kmh: 70.0
+      taper_start_soc: 0.8
+      taper_end_power_frac: 0.25
+      accepted_plugs:
+      - AC
+      - DC
+      source: calibrated
 energy:
-  payload_factor_kwh_per_km_kg: 0.00006  # assumption
+  mode: physics_v2
+  payload_factor_kwh_per_km_kg: 6.0e-05
   temp_factor: 1.0
-
+  ambient_temp_c: 30.0
+  air_density_kg_m3: 1.225
+  gravity_mps2: 9.81
+  stop_start_congested_speed_kmh: 28.0
+  stop_start_max_stops_per_km: 2.2
+  temp_segments:
+  - max_temp_c: 18.0
+    aux_multiplier: 1.1
+    efficiency_multiplier: 1.06
+  - max_temp_c: 32.0
+    aux_multiplier: 1.0
+    efficiency_multiplier: 1.0
+  - max_temp_c: 40.0
+    aux_multiplier: 1.35
+    efficiency_multiplier: 1.05
+  - max_temp_c: 60.0
+    aux_multiplier: 1.7
+    efficiency_multiplier: 1.12
+  source: calibrated
 traffic:
-  # Multipliers by time of day (minute from 06:00)
-  # 06:00-08:00 (0-120): 1.0
-  # 08:00-11:00 (120-300): 1.4
-  # 11:00-17:00 (300-660): 1.2
-  # 17:00-20:00 (660-840): 1.5
-  # 20:00-21:00 (840-900): 1.2
-  # 21:00-22:00 (900-960): 1.0
+  profile_path: data/nagpur/traffic_profile.json
+  day_type: weekday
+  weather_variant: normal
+  execution_noise_sigma: 0.0
   schedule:
-    - [0, 120, 1.0]
-    - [120, 300, 1.4]
-    - [300, 660, 1.2]
-    - [660, 840, 1.5]
-    - [840, 900, 1.2]
-    - [900, 960, 1.0]
+  - - 0
+    - 120
+    - 1.0
+  - - 120
+    - 300
+    - 1.4
+  - - 300
+    - 660
+    - 1.2
+  - - 660
+    - 840
+    - 1.5
+  - - 840
+    - 900
+    - 1.2
+  - - 900
+    - 960
+    - 1.0
   incident_multiplier: 1.8
-
+  source: uncalibrated_assumption
 tariff:
-  # INR per kWh (assumption)
-  night_inr_per_kwh: 6.0    # 22:00 - 06:00
-  day_inr_per_kwh: 8.0      # 06:00 - 18:00 (t=0..720)
-  peak_inr_per_kwh: 10.0    # 18:00 - 22:00 (t=720..960)
+  night_inr_per_kwh: 6.0
+  day_inr_per_kwh: 8.0
+  peak_inr_per_kwh: 10.0
   dc_premium_inr_per_kwh: 2.0
-
+  demand_charge_enabled: false
+  demand_charge_inr_per_kw: 150.0
+  source: assumed
 charging:
-  taper_start_soc: 0.80
+  taper_start_soc: 0.8
   taper_end_power_frac: 0.25
   useful_soc_limit: 0.95
   charging_efficiency: 0.92
-
+  default_site_max_kw: 120.0
+  allow_plug_reservation: false
+  source: assumed
 stress:
   deep_discharge_weight: 2.0
-  deep_discharge_threshold: 0.20
+  deep_discharge_threshold: 0.2
   high_soc_weight: 1.0
-  high_soc_threshold: 0.90
+  high_soc_threshold: 0.9
   dc_fast_weight: 0.5
-
+  enable_capacity_fade_proxy: false
+  fade_ambient_temp_c: 32.0
+  source: assumed
 env:
   k_jobs: 8
   m_chargers: 4
   hard_deadline: false
   max_consecutive_waits: 6
   wait_step_minutes: 10.0
-
+  source: assumed
 reward:
-  on_time_delivery: 25.0
-  late_delivery_base: 8.0
-  late_per_minute: 0.05
-  late_floor: -4.0
-  urgent_on_time_bonus: 10.0
-  failed_job_penalty: -35.0
-  energy_cost_per_inr: -0.18
-  energy_used_per_kwh: -0.80
-  queue_per_minute: -0.25
-  idle_wait_per_minute: -0.10
-  stress_per_unit: -1.0
-  peak_unneeded_charge_penalty: -5.0
-  forced_charge_penalty: -4.0
-  stranding_penalty: -1000.0
-  terminal_soc_bonus_per_pct: 0.2
-  terminal_soc_bonus_max: 5.0
+  mode: v2_inr
+  delivery_value_inr: 120.0
+  urgent_on_time_bonus_inr: 40.0
+  late_fraction: 0.20
+  late_base_inr: 24.0
+  late_per_min_inr: 1.2
+  late_cap_inr: 134.0
+  failed_job_penalty_inr: -180.0
+  energy_cost_per_inr: -1.0
+  sustainability_kwh_weight: 0.0
+  queue_per_min_inr: -1.5
+  idle_wait_per_min_inr: -0.5
+  stress_per_unit_inr: -4.0
+  forced_charge_penalty_inr: -15.0
+  stranding_penalty_inr: -5000.0
+  terminal_soc_bonus_per_pct_inr: 0.5
+  terminal_soc_bonus_max_inr: 15.0
+  source: assumed
+presets:
+  easy:
+    num_vans: 8
+    num_jobs: 18
+    num_chargers: 8
+    disruption_prob: 0.05
+    hard_case_prob: 0.05
+  balanced:
+    num_vans: 8
+    num_jobs: 40
+    num_chargers: 7
+    disruption_prob: 0.20
+    hard_case_prob: 0.20
+  scarce_vans:
+    num_vans: 4
+    num_jobs: 36
+    num_chargers: 6
+    disruption_prob: 0.15
+    hard_case_prob: 0.25
+  scarce_chargers:
+    num_vans: 8
+    num_jobs: 40
+    num_chargers: 2
+    disruption_prob: 0.20
+    hard_case_prob: 0.60
+  disrupted:
+    num_vans: 8
+    num_jobs: 40
+    num_chargers: 6
+    disruption_prob: 0.75
+    hard_case_prob: 0.25
+  stress:
+    num_vans: 5
+    num_jobs: 50
+    num_chargers: 3
+    disruption_prob: 0.75
+    hard_case_prob: 0.60

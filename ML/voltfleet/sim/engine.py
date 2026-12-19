@@ -8,13 +8,16 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 
+import numpy as np
+
 from voltfleet.sim.charging import (
     ChargeSessionResult,
     price_per_kwh,
     simulate_charging_session,
 )
-from voltfleet.sim.config import VoltFleetConfig
+from voltfleet.sim.config import VehicleTypeConfig, VoltFleetConfig
 from voltfleet.sim.energy import deep_discharge_stress, leg_energy_kwh, leg_time_min
+from voltfleet.sim.feasibility import compute_emergency_margin_kwh, compute_planning_reserve_kwh
 from voltfleet.sim.geo import NagpurGeo
 from voltfleet.sim.metrics import compute_kpis
 from voltfleet.sim.scenario import ChargerSpec, JobSpec, Scenario, VanSpec
@@ -35,6 +38,8 @@ class VanState:
     max_dc_kw: float
     max_ac_kw: float
     consumption_scale: float
+    vehicle_type_cfg: Optional[VehicleTypeConfig] = None
+    accepted_plugs: Tuple[str, ...] = ("AC", "DC")
 
     state: str = "IDLE"  # IDLE, TO_PICKUP, TO_DROP, TO_CHARGER, QUEUED, CHARGING, WAITING, BROKEN
     current_job_id: Optional[str] = None
@@ -110,6 +115,7 @@ class PlugState:
     power_kw: float
     occupied_by: Optional[str] = None
     active_power_kw: float = 0.0
+    reserved_for: Optional[str] = None
 
 
 @dataclass
@@ -120,9 +126,25 @@ class ChargerState:
     plugs: List[PlugState]
     queue: Deque[str] = field(default_factory=deque)
     operational: bool = True
+    site_max_kw: float = 120.0
+    maintenance_windows: List[Tuple[float, float]] = field(default_factory=list)
+
+    def is_operational_at(self, t_min: float) -> bool:
+        if not self.operational:
+            return False
+        for m_start, m_end in self.maintenance_windows:
+            if m_start <= t_min < m_end:
+                return False
+        return True
+
+    def available_site_kw(self) -> float:
+        used_kw = sum(p.active_power_kw for p in self.plugs if p.occupied_by is not None)
+        return float(max(0.0, self.site_max_kw - used_kw))
 
     def accepts_van(self, van: VanState) -> bool:
         for p in self.plugs:
+            if p.plug_type not in van.accepted_plugs:
+                continue
             if p.plug_type == "DC" and van.max_dc_kw > 0:
                 return True
             if p.plug_type == "AC" and van.max_ac_kw > 0:
@@ -132,7 +154,7 @@ class ChargerState:
     def free_plugs_for(self, van: VanState) -> List[PlugState]:
         res: List[PlugState] = []
         for p in self.plugs:
-            if p.occupied_by is None:
+            if p.occupied_by is None and p.plug_type in van.accepted_plugs and p.reserved_for in (None, van.id):
                 if (p.plug_type == "DC" and van.max_dc_kw > 0) or (
                     p.plug_type == "AC" and van.max_ac_kw > 0
                 ):
@@ -143,10 +165,22 @@ class ChargerState:
 class FleetSimulator:
     """Discrete-event simulator for Nagpur EV delivery fleet."""
 
-    def __init__(self, geo: NagpurGeo, cfg: VoltFleetConfig, scenario: Scenario) -> None:
+    def __init__(
+        self,
+        geo: NagpurGeo,
+        cfg: VoltFleetConfig,
+        scenario: Scenario,
+        exec_energy_scale: float = 1.0,
+        exec_traffic_noise: bool = False,
+        allow_empirical_stranding: bool = False,
+    ) -> None:
         self.geo = geo
         self.cfg = cfg
         self.scenario = scenario
+        self.exec_energy_scale: float = float(exec_energy_scale)
+        self.exec_traffic_noise: bool = bool(exec_traffic_noise)
+        self.allow_empirical_stranding: bool = bool(allow_empirical_stranding)
+        self._exec_rng = np.random.default_rng(int(scenario.seed) + 7919)
 
         self.t: float = 0.0
         self.day_end: float = float(cfg.operating_day.total_minutes)
@@ -154,7 +188,11 @@ class FleetSimulator:
         self._seq: int = 0
         self._heap: List[Tuple[float, int, str, Dict[str, Any]]] = []
 
-        self.traffic = TrafficModel(cfg.traffic, episode_scale=scenario.traffic_episode_scale)
+        self.traffic = TrafficModel(
+            cfg.traffic,
+            episode_scale=scenario.traffic_episode_scale,
+            start_hour=cfg.operating_day.start_hour,
+        )
 
         # Initialize vans
         self.vans: Dict[str, VanState] = {}
@@ -163,6 +201,8 @@ class FleetSimulator:
             usable = vs.battery_kwh * vs.health
             start_e = usable * vs.start_soc
             lat0, lon0 = geo.coords(vs.home_hub_key)
+            vt_cfg = cfg.fleet.vehicle_types.get(vs.van_type)
+            acc_plugs = tuple(vt_cfg.accepted_plugs) if vt_cfg is not None else ("AC", "DC")
             v = VanState(
                 id=vs.id,
                 van_type=vs.van_type,
@@ -176,6 +216,8 @@ class FleetSimulator:
                 max_dc_kw=vs.max_dc_kw,
                 max_ac_kw=vs.max_ac_kw,
                 consumption_scale=vs.consumption_scale,
+                vehicle_type_cfg=vt_cfg,
+                accepted_plugs=acc_plugs,
                 leg_from_key=vs.home_hub_key,
                 leg_to_key=vs.home_hub_key,
                 current_lat=lat0,
@@ -194,7 +236,13 @@ class FleetSimulator:
                 PlugState(index=idx, plug_type=p.type, power_kw=p.power_kw)
                 for idx, p in enumerate(cs.plugs)
             ]
-            c = ChargerState(id=cs.id, name=cs.name, node_key=cs.node_key, plugs=plugs)
+            c = ChargerState(
+                id=cs.id,
+                name=cs.name,
+                node_key=cs.node_key,
+                plugs=plugs,
+                site_max_kw=cfg.charging.default_site_max_kw,
+            )
             self.chargers[c.id] = c
             self.charger_order.append(c.id)
 
@@ -242,6 +290,19 @@ class FleetSimulator:
 
         # Per-step delta tracking for RL reward attribution
         self._step_deltas: Dict[str, Any] = self._fresh_step_deltas()
+
+        # Flag overweight indivisible jobs at intake so RL excludes them
+        max_fleet_payload = max((v.payload_kg for v in self.vans.values()), default=0.0)
+        for j in self.jobs.values():
+            if not j.divisible and j.weight_kg > max_fleet_payload:
+                j.status = "UNSERVICEABLE_WEIGHT"
+                self._log(
+                    "unserviceable_weight",
+                    job_id=j.id,
+                    from_key=j.pickup_key,
+                    to_key=j.drop_key,
+                    reason=f"Order {j.id} ({j.weight_kg:.1f}kg) indivisible and exceeds max fleet capacity ({max_fleet_payload:.1f}kg)",
+                )
 
     def _fresh_step_deltas(self) -> Dict[str, Any]:
         return {
@@ -299,11 +360,53 @@ class FleetSimulator:
             }
         )
 
-    def _leg_energy_and_time(
-        self, from_key: int, to_key: int, van: VanState, payload_kg: float
+    def _effective_speed_and_time(
+        self, from_key: int, to_key: int, van: VanState, at_t: Optional[float] = None
     ) -> Tuple[float, float, float]:
         dist = self.geo.dist(from_key, to_key)
         base_t = self.geo.time(from_key, to_key)
+        t_eval = self.t if at_t is None else float(at_t)
+        zone = self.geo.zone(from_key)
+        v_max = van.vehicle_type_cfg.max_speed_kmh if van.vehicle_type_cfg is not None else 65.0
+        if self.traffic.profile_data is not None:
+            speed = self.traffic.speed_kmh(t_eval, zone, vehicle_max_kmh=v_max)
+            t_min = self.traffic.travel_time_min(dist, t_eval, zone, vehicle_max_kmh=v_max)
+        else:
+            tf = self.traffic.factor(t_eval, zone)
+            speed = min(v_max, 22.0 / max(0.25, tf))
+            t_min = leg_time_min(base_t, tf)
+        return dist, speed, t_min
+
+    def _leg_energy_only(
+        self, from_key: int, to_key: int, van: VanState, payload_kg: float, at_t: Optional[float] = None
+    ) -> float:
+        dist = self.geo.dist(from_key, to_key)
+        if dist <= 0.0:
+            return 0.0
+        t_eval = self.t if at_t is None else float(at_t)
+        zone = self.geo.zone(from_key)
+        tf = self.traffic.factor(t_eval, zone)
+        if self.traffic.profile_data is not None:
+            v_max = van.vehicle_type_cfg.max_speed_kmh if van.vehicle_type_cfg is not None else 65.0
+            speed = self.traffic.speed_kmh(t_eval, zone, vehicle_max_kmh=v_max)
+        else:
+            v_max = van.vehicle_type_cfg.max_speed_kmh if van.vehicle_type_cfg is not None else 65.0
+            speed = min(v_max, 22.0 / max(0.25, tf))
+        return leg_energy_kwh(
+            dist,
+            van.base_kwh_per_km,
+            payload_kg,
+            tf,
+            self.cfg.energy,
+            van.consumption_scale,
+            vehicle_physics=van.vehicle_type_cfg,
+            speed_kmh=speed,
+        )
+
+    def _leg_energy_and_time(
+        self, from_key: int, to_key: int, van: VanState, payload_kg: float
+    ) -> Tuple[float, float, float]:
+        dist, speed, t_min = self._effective_speed_and_time(from_key, to_key, van)
         tf = self.traffic.factor(self.t, self.geo.zone(from_key))
         e = leg_energy_kwh(
             dist,
@@ -312,77 +415,138 @@ class FleetSimulator:
             tf,
             self.cfg.energy,
             van.consumption_scale,
+            vehicle_physics=van.vehicle_type_cfg,
+            speed_kmh=speed,
         )
-        t_min = leg_time_min(base_t, tf)
         return e, t_min, dist
 
     def min_energy_to_nearest_working_charger(self, from_key: int, van: VanState) -> float:
-        best = float("inf")
-        tf = self.traffic.factor(self.t, self.geo.zone(from_key))
+        best_dist = float("inf")
+        t_now = self.t
+        dist_fn = self.geo.dist
+        chargers = self.chargers
         for cid in self.charger_order:
-            ch = self.chargers[cid]
-            if not ch.operational or not ch.accepts_van(van):
+            ch = chargers[cid]
+            if not ch.is_operational_at(t_now) or not ch.accepts_van(van):
                 continue
-            dist = self.geo.dist(from_key, ch.node_key)
-            e = leg_energy_kwh(
-                dist, van.base_kwh_per_km, 0.0, tf, self.cfg.energy, van.consumption_scale
-            )
-            if e < best:
-                best = e
-        return best
+            d = dist_fn(from_key, ch.node_key)
+            if d < best_dist:
+                best_dist = d
+        if best_dist == float("inf"):
+            return float("inf")
+        zone = self.geo.zone(from_key)
+        tf = self.traffic.factor(t_now, zone)
+        v_max = van.vehicle_type_cfg.max_speed_kmh if van.vehicle_type_cfg is not None else 65.0
+        speed = self.traffic.speed_kmh(t_now, zone, vehicle_max_kmh=v_max) if self.traffic.profile_data is not None else None
+        return leg_energy_kwh(
+            best_dist,
+            van.base_kwh_per_km,
+            0.0,
+            tf,
+            self.cfg.energy,
+            van.consumption_scale,
+            vehicle_physics=van.vehicle_type_cfg,
+            speed_kmh=speed,
+        )
 
     def is_job_feasible(self, van: VanState, job: JobState, check_deadline: bool = False) -> bool:
         if job.status != "PENDING" or job.weight_kg > van.payload_kg:
             return False
         e1, t1, _ = self._leg_energy_and_time(van.node_key, job.pickup_key, van, 0.0)
-        tf_drop = self.traffic.factor(
-            self.t + t1 + self.cfg.operating_day.pickup_load_min, self.geo.zone(job.pickup_key)
-        )
-        dist2 = self.geo.dist(job.pickup_key, job.drop_key)
-        e2 = leg_energy_kwh(
-            dist2, van.base_kwh_per_km, job.weight_kg, tf_drop, self.cfg.energy, van.consumption_scale
-        )
+        t_drop_start = self.t + t1 + self.cfg.operating_day.pickup_load_min
+        if check_deadline:
+            dist2, speed2, t2 = self._effective_speed_and_time(job.pickup_key, job.drop_key, van, at_t=t_drop_start)
+            tf_drop = self.traffic.factor(t_drop_start, self.geo.zone(job.pickup_key))
+            e2 = leg_energy_kwh(
+                dist2,
+                van.base_kwh_per_km,
+                job.weight_kg,
+                tf_drop,
+                self.cfg.energy,
+                van.consumption_scale,
+                vehicle_physics=van.vehicle_type_cfg,
+                speed_kmh=speed2,
+            )
+        else:
+            t2 = 0.0
+            e2 = self._leg_energy_only(job.pickup_key, job.drop_key, van, job.weight_kg, at_t=t_drop_start)
         e_chg = self.min_energy_to_nearest_working_charger(job.drop_key, van)
-        reserve_kwh = self.cfg.fleet.safe_reserve_frac * van.usable_capacity_kwh
+        reserve_kwh = compute_planning_reserve_kwh(van.usable_capacity_kwh, e1 + e2, self.cfg.fleet)
         if (van.energy_kwh - (e1 + e2 + e_chg)) < reserve_kwh - 1e-9:
             return False
         if check_deadline:
-            t2 = leg_time_min(self.geo.time(job.pickup_key, job.drop_key), tf_drop)
-            finish_t = self.t + t1 + self.cfg.operating_day.pickup_load_min + t2 + job.service_time
+            finish_t = t_drop_start + t2 + job.service_time
             if finish_t > job.deadline:
                 return False
         return True
 
-    def is_charger_feasible(self, van: VanState, charger: ChargerState) -> bool:
-        if not charger.operational or not charger.accepts_van(van):
+    def is_charger_feasible(self, van: VanState, charger: ChargerState, emergency: bool = False) -> bool:
+        if not charger.is_operational_at(self.t) or not charger.accepts_van(van):
             return False
         if van.soc >= self.cfg.charging.useful_soc_limit - 1e-9:
             return False
-        e, _, _ = self._leg_energy_and_time(van.node_key, charger.node_key, van, 0.0)
-        margin_kwh = self.cfg.fleet.charger_margin_frac * van.usable_capacity_kwh
+        e = self._leg_energy_only(van.node_key, charger.node_key, van, 0.0)
+        margin_kwh = (
+            compute_emergency_margin_kwh(van.usable_capacity_kwh, self.cfg.fleet)
+            if emergency
+            else compute_planning_reserve_kwh(van.usable_capacity_kwh, e, self.cfg.fleet)
+        )
         return (van.energy_kwh - e) >= margin_kwh - 1e-9
 
     def pending_jobs(self) -> List[JobState]:
         return [self.jobs[jid] for jid in self.job_order if self.jobs[jid].status == "PENDING"]
 
     def operational_chargers(self) -> List[ChargerState]:
-        return [self.chargers[cid] for cid in self.charger_order if self.chargers[cid].operational]
+        return [self.chargers[cid] for cid in self.charger_order if self.chargers[cid].is_operational_at(self.t)]
 
     def _consume_leg_energy(self, van: VanState, e: float, dist_km: float, drive_min: float) -> None:
-        if van.energy_kwh - e < -1e-6:
+        actual_e = float(e) * self.exec_energy_scale
+        if van.energy_kwh - actual_e < -1e-6:
             self.strandings += 1
             self._step_deltas["strandings"] += 1
-            raise RuntimeError(
-                f"Stranding bug: van {van.id} at t={self.t:.2f} needed {e:.4f} kWh, has {van.energy_kwh:.4f} kWh"
+            if not self.allow_empirical_stranding:
+                raise RuntimeError(
+                    f"Stranding bug: van {van.id} at t={self.t:.2f} needed {actual_e:.4f} kWh, has {van.energy_kwh:.4f} kWh"
+                )
+            van.energy_used_kwh += van.energy_kwh
+            self._step_deltas["energy_used_kwh"] += van.energy_kwh
+            van.energy_kwh = 0.0
+            van.distance_km += dist_km
+            van.drive_minutes += drive_min
+            van.min_soc_reached = 0.0
+            if van.current_job_id is not None and van.current_job_id in self.jobs:
+                j = self.jobs[van.current_job_id]
+                if j.status == "ASSIGNED":
+                    j.status = "FAILED"
+                    self._step_deltas["failed_jobs"] += 1
+                van.current_job_id = None
+                van.current_payload_kg = 0.0
+            if van.queued_job_id is not None and van.queued_job_id in self.jobs:
+                qj = self.jobs[van.queued_job_id]
+                if qj.status == "RESERVED":
+                    qj.status = "PENDING"
+                    qj.assigned_van_id = None
+                van.queued_job_id = None
+            van.state = "BROKEN"
+            van.broken_until = self.day_end + 1.0
+            self._log(
+                "stranding",
+                van_id=van.id,
+                from_key=van.node_key,
+                to_key=van.leg_to_key,
+                soc_pct=0.0,
+                kwh=actual_e,
+                reason=f"Empirical stranding under model mismatch (needed {actual_e:.2f} kWh)",
             )
-        van.energy_kwh = max(0.0, van.energy_kwh - e)
-        van.energy_used_kwh += e
+            return
+        van.energy_kwh = max(0.0, van.energy_kwh - actual_e)
+        van.energy_used_kwh += actual_e
         van.distance_km += dist_km
         van.drive_minutes += drive_min
         van.min_soc_reached = min(van.min_soc_reached, van.soc)
         stress = deep_discharge_stress(van.soc, self.cfg.stress)
         van.stress_score += stress
-        self._step_deltas["energy_used_kwh"] += e
+        self._step_deltas["energy_used_kwh"] += actual_e
         self._step_deltas["stress_added"] += stress
 
     def _update_peak_charging_kw(self) -> None:
@@ -407,6 +571,10 @@ class FleetSimulator:
         if van.soc > 0.50 and price_per_kwh(self.t, plug.plug_type, self.cfg.tariff) >= self.cfg.tariff.peak_inr_per_kwh:
             self._step_deltas["peak_unneeded_charges"] += 1
 
+        taper_start = van.vehicle_type_cfg.taper_start_soc if van.vehicle_type_cfg is not None else None
+        taper_end = van.vehicle_type_cfg.taper_end_power_frac if van.vehicle_type_cfg is not None else None
+        site_avail = charger.available_site_kw()
+
         res = simulate_charging_session(
             start_t_min=self.t,
             start_energy_kwh=van.energy_kwh,
@@ -420,6 +588,9 @@ class FleetSimulator:
             charging_cfg=self.cfg.charging,
             stress_cfg=self.cfg.stress,
             max_end_t_min=self.day_end,
+            site_available_kw=site_avail,
+            taper_start_soc=taper_start,
+            taper_end_power_frac=taper_end,
         )
 
         van.state = "CHARGING"
@@ -432,7 +603,8 @@ class FleetSimulator:
 
         van_limit = van.max_dc_kw if plug.plug_type == "DC" else van.max_ac_kw
         plug.occupied_by = van.id
-        plug.active_power_kw = min(plug.power_kw, van_limit)
+        plug.reserved_for = None
+        plug.active_power_kw = min(plug.power_kw, van_limit, site_avail)
         self._update_peak_charging_kw()
 
         self._log(
@@ -464,6 +636,8 @@ class FleetSimulator:
             return
         plug = charger.plugs[van.charge_plug_idx]
         elapsed = max(0.0, self.t - van.charge_start_t)
+        taper_start = van.vehicle_type_cfg.taper_start_soc if van.vehicle_type_cfg is not None else None
+        taper_end = van.vehicle_type_cfg.taper_end_power_frac if van.vehicle_type_cfg is not None else None
         res = simulate_charging_session(
             start_t_min=van.charge_start_t,
             start_energy_kwh=van.charge_start_energy,
@@ -477,6 +651,9 @@ class FleetSimulator:
             charging_cfg=self.cfg.charging,
             stress_cfg=self.cfg.stress,
             max_end_t_min=self.t,
+            site_available_kw=max(plug.active_power_kw, charger.available_site_kw()),
+            taper_start_soc=taper_start,
+            taper_end_power_frac=taper_end,
         )
         van.energy_kwh = res.end_energy_kwh
         van.energy_charged_kwh += res.energy_added_kwh
@@ -498,12 +675,12 @@ class FleetSimulator:
         van.time_free = self.t
         self._push_event(self.t, "VAN_FREE", {"van_id": van.id})
 
-    def _best_reachable_charger(self, van: VanState) -> Optional[ChargerState]:
+    def _best_reachable_charger(self, van: VanState, emergency: bool = True) -> Optional[ChargerState]:
         best_ch: Optional[ChargerState] = None
         best_score = float("inf")
         for cid in self.charger_order:
             ch = self.chargers[cid]
-            if not self.is_charger_feasible(van, ch):
+            if not self.is_charger_feasible(van, ch, emergency=emergency):
                 continue
             _, t_min, _ = self._leg_energy_and_time(van.node_key, ch.node_key, van, 0.0)
             q_pen = len(ch.queue) * 15.0
@@ -596,11 +773,13 @@ class FleetSimulator:
                         job.status = "PENDING"
                         job.assigned_van_id = None
                     else:
-                        # Parcel on board: make available for rescue/transfer at broken van's node!
+                        # Parcel on board: stage explicit rescue job at broken van's node with configured transfer time
+                        transfer_min = float(self.cfg.operating_day.rescue_transfer_min)
                         job.status = "PENDING"
                         job.pickup_key = v.node_key
                         job.picked_up = False
                         job.assigned_van_id = None
+                        job.service_time += transfer_min
                         self._log(
                             "transfer_requested",
                             van_id=vid,
@@ -608,7 +787,7 @@ class FleetSimulator:
                             from_key=v.node_key,
                             to_key=job.drop_key,
                             soc_pct=v.soc * 100.0,
-                            reason=f"Van {vid} breakdown with {job.id} onboard: parcel staged at node {v.node_key} for vehicle transfer",
+                            reason=f"Van {vid} breakdown with {job.id} onboard: rescue staged at node {v.node_key} (+{transfer_min:.0f}m transfer)",
                         )
                     v.current_job_id = None
                     v.current_payload_kg = 0.0
@@ -785,9 +964,18 @@ class FleetSimulator:
                 v.node_key = job.pickup_key
                 # Check if a mid-leg traffic incident made pickup->drop unsafe before loading parcel
                 load_t = self.cfg.operating_day.pickup_load_min
-                dist2 = self.geo.dist(job.pickup_key, job.drop_key)
+                dist2, speed2, _ = self._effective_speed_and_time(job.pickup_key, job.drop_key, v, at_t=self.t + load_t)
                 tf2 = self.traffic.factor(self.t + load_t, self.geo.zone(job.pickup_key))
-                e2 = leg_energy_kwh(dist2, v.base_kwh_per_km, job.weight_kg, tf2, self.cfg.energy, v.consumption_scale)
+                e2 = leg_energy_kwh(
+                    dist2,
+                    v.base_kwh_per_km,
+                    job.weight_kg,
+                    tf2,
+                    self.cfg.energy,
+                    v.consumption_scale,
+                    vehicle_physics=v.vehicle_type_cfg,
+                    speed_kmh=speed2,
+                )
                 e_chg = self.min_energy_to_nearest_working_charger(job.drop_key, v)
                 reserve_kwh = self.cfg.fleet.safe_reserve_frac * v.usable_capacity_kwh
                 if (v.energy_kwh - (e2 + e_chg)) < reserve_kwh - 1e-9 or (v.energy_kwh - e2) < 0.0:
@@ -841,14 +1029,26 @@ class FleetSimulator:
                 seg_t = float(payload["seg_t"])
                 frac = 1.0 / n_segs
                 seg_dist = v.leg_total_km * frac
-                tf = self.traffic.factor(self.t, self.geo.zone(v.leg_from_key))
+                zone = self.geo.zone(v.leg_from_key)
+                tf = self.traffic.factor(self.t, zone)
+                v_max = v.vehicle_type_cfg.max_speed_kmh if v.vehicle_type_cfg is not None else 65.0
+                seg_speed = self.traffic.speed_kmh(self.t, zone, vehicle_max_kmh=v_max) if self.traffic.profile_data is not None else None
                 seg_e = leg_energy_kwh(
-                    seg_dist, v.base_kwh_per_km, v.leg_payload_kg, tf, self.cfg.energy, v.consumption_scale
+                    seg_dist,
+                    v.base_kwh_per_km,
+                    v.leg_payload_kg,
+                    tf,
+                    self.cfg.energy,
+                    v.consumption_scale,
+                    vehicle_physics=v.vehicle_type_cfg,
+                    speed_kmh=seg_speed,
                 )
-                # Guard against mid-segment stranding if an unexpected battery drop or closure hit
-                if v.energy_kwh - seg_e < 0.0:
+                # Guard against mid-segment stranding only when empirical stranding is disabled
+                if not self.allow_empirical_stranding and v.energy_kwh - seg_e < 0.0:
                     seg_e = max(0.0, v.energy_kwh - 0.01 * v.usable_capacity_kwh)
                 self._consume_leg_energy(v, seg_e, seg_dist, seg_t)
+                if v.state == "BROKEN":
+                    continue
                 v.leg_travelled_km += seg_dist
                 v.leg_remaining_km = max(0.0, v.leg_total_km - v.leg_travelled_km)
                 v.leg_progress = (seg_idx + 1) / n_segs
@@ -861,10 +1061,29 @@ class FleetSimulator:
                     self._push_event(self.t, payload["finish_etype"], payload["finish_payload"])
                 else:
                     rem_frac = 1.0 - v.leg_progress
-                    rem_t_next = leg_time_min(base_t * frac, tf)
-                    v.leg_end_t = self.t + leg_time_min(base_t * rem_frac, tf)
+                    if self.traffic.profile_data is not None:
+                        rem_t_total = self.traffic.travel_time_min(
+                            v.leg_remaining_km,
+                            self.t,
+                            zone,
+                            vehicle_max_kmh=v_max,
+                            rng=self._exec_rng if self.exec_traffic_noise else None,
+                            apply_noise=self.exec_traffic_noise,
+                        )
+                        rem_t_next = rem_t_total / max(1, (n_segs - seg_idx - 1))
+                        v.leg_end_t = self.t + rem_t_total
+                    else:
+                        rem_t_next = leg_time_min(base_t * frac, tf)
+                        v.leg_end_t = self.t + leg_time_min(base_t * rem_frac, tf)
                     rem_e = leg_energy_kwh(
-                        v.leg_remaining_km, v.base_kwh_per_km, v.leg_payload_kg, tf, self.cfg.energy, v.consumption_scale
+                        v.leg_remaining_km,
+                        v.base_kwh_per_km,
+                        v.leg_payload_kg,
+                        tf,
+                        self.cfg.energy,
+                        v.consumption_scale,
+                        vehicle_physics=v.vehicle_type_cfg,
+                        speed_kmh=seg_speed,
                     )
                     reserve_kwh = self.cfg.fleet.safe_reserve_frac * v.usable_capacity_kwh
                     # Rolling safety check mid-journey
@@ -1076,20 +1295,31 @@ class FleetSimulator:
                     self._finalize_day()
                     return None
 
-                # Safety Rule 4: forced charge fallback if no feasible job and low SoC
-                low_thresh = self.cfg.fleet.safe_reserve_frac + self.cfg.fleet.forced_charge_buffer_frac
-                if v.soc < low_thresh and not any(self.is_job_feasible(v, j) for j in self.pending_jobs()):
-                    best_ch = self._best_reachable_charger(v)
-                    if best_ch is not None:
-                        self.forced_charges += 1
-                        self._step_deltas["forced_charges"] += 1
-                        self._dispatch_to_charger(
-                            v,
-                            best_ch,
-                            reason=f"Safety layer forced charge (SoC {v.soc * 100:.0f}% < {low_thresh * 100:.0f}%)",
-                            event_name="forced_charge",
-                        )
-                        continue
+                # Safety Rule 4: unified planning-reserve forced charge fallback if no feasible job
+                if not any(self.is_job_feasible(v, j) for j in self.pending_jobs()):
+                    e_near_chg = self.min_energy_to_nearest_working_charger(v.node_key, v)
+                    req_reserve = compute_planning_reserve_kwh(v.usable_capacity_kwh, e_near_chg if not math.isinf(e_near_chg) else 0.0, self.cfg.fleet)
+                    if (v.energy_kwh - e_near_chg) < req_reserve - 1e-9:
+                        best_ch = self._best_reachable_charger(v, emergency=True)
+                        if best_ch is not None:
+                            self.forced_charges += 1
+                            self._step_deltas["forced_charges"] += 1
+                            self._dispatch_to_charger(
+                                v,
+                                best_ch,
+                                reason=f"Safety layer forced charge (SoC {v.soc * 100:.0f}% below planning reserve)",
+                                event_name="forced_charge",
+                            )
+                            continue
+
+                tick = self.cfg.env.decision_tick_minutes
+                if tick is not None and tick > 0.0 and self.t > 1e-6:
+                    rem = self.t % tick
+                    if rem > 1e-6 and (tick - rem) > 1e-6:
+                        next_tick = self.t + (tick - rem)
+                        if next_tick < self.day_end - 1e-9:
+                            self._push_event(next_tick, "VAN_FREE", {"van_id": v.id})
+                            continue
 
                 self.pending_decision_van_id = v.id
                 return v.id
@@ -1108,13 +1338,21 @@ class FleetSimulator:
         finish_etype: str,
         finish_payload: Dict[str, Any],
     ) -> Tuple[float, float]:
-        dist_km = self.geo.dist(from_key, to_key)
+        dist_km, speed, est_t = self._effective_speed_and_time(from_key, to_key, van, at_t=start_t)
+        if self.exec_traffic_noise and self.traffic.config.execution_noise_sigma > 0.0 and dist_km > 0.0:
+            est_t *= float(self._exec_rng.lognormal(mean=0.0, sigma=self.traffic.config.execution_noise_sigma))
         base_t = self.geo.time(from_key, to_key)
         tf = self.traffic.factor(start_t, self.geo.zone(from_key))
         est_e = leg_energy_kwh(
-            dist_km, van.base_kwh_per_km, payload_kg, tf, self.cfg.energy, van.consumption_scale
+            dist_km,
+            van.base_kwh_per_km,
+            payload_kg,
+            tf,
+            self.cfg.energy,
+            van.consumption_scale,
+            vehicle_physics=van.vehicle_type_cfg,
+            speed_kmh=speed,
         )
-        est_t = leg_time_min(base_t, tf)
         n_segs = max(1, min(4, int(math.ceil(base_t / 12.0)))) if dist_km > 1e-6 else 1
 
         van.leg_id += 1

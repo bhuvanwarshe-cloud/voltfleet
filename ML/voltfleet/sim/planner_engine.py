@@ -757,15 +757,34 @@ def build_plan_preview(
         f"{int(kpis.get('unserved_jobs', 0))} unserved, ₹{kpis.get('energy_cost_inr', 0):.0f} total electricity cost, "
         f"0 strandings."
     )
+    from voltfleet.sim.state_engine import build_canonical_fleet_state, build_provenance
+
+    canonical_end = build_canonical_fleet_state(sim, operation_mode="simulation")
+    init_sim = FleetSimulator(geo, cfg, scen)
+    init_fp = build_canonical_fleet_state(init_sim, operation_mode="simulation").state_fingerprint
+    provenance = build_provenance(
+        cfg=cfg,
+        geo_mode=geo.geo_mode,
+        traffic_source=sim.traffic.source_tag,
+        policy_version=getattr(central_planner, "name", "ppo"),
+        seed=scen.seed,
+        operation_mode="simulation",
+    )
+
     has_edits = bool(overrides or seq_norm)
     status = PlanStatus.MODIFIED.value if has_edits else PlanStatus.READY_FOR_REVIEW.value
     return {
         "plan_id": pid,
+        "version": 1,
         "status": status,
+        "dispatch_mode": "simulated",
+        "state_fingerprint": init_fp,
+        "end_state_fingerprint": canonical_end.state_fingerprint,
         "seed": scen.seed,
         "created_at": datetime.now().isoformat(),
         "updated_at": datetime.now().isoformat(),
         "plan_summary_text": plan_summary_text,
+        "provenance": provenance,
         "validation": validation,
         "overrides": overrides,
         "sequence_overrides": seq_norm,
@@ -779,20 +798,60 @@ def build_plan_preview(
     }
 
 
-class PlanStore:
-    """JSON file store for the Fleet Manager plan approval lifecycle."""
+def reconcile_plan_against_state(
+    plan: Dict[str, Any],
+    current_fingerprint: str,
+    actual_kpis: Optional[Dict[str, float]] = None,
+) -> Dict[str, Any]:
+    """Compare a plan's snapshot fingerprint & predicted KPIs against current fleet state."""
+    expected_fp = plan.get("state_fingerprint")
+    stale = bool(expected_fp and current_fingerprint and expected_fp != current_fingerprint)
+    pred = plan.get("preview_kpis", {})
+    deviations: Dict[str, Any] = {}
+    if actual_kpis:
+        deviations = {
+            "on_time_delta": round(float(actual_kpis.get("on_time_rate", 0.0)) - float(pred.get("on_time_rate", 0.0)), 4),
+            "cost_delta_inr": round(float(actual_kpis.get("energy_cost_inr", 0.0)) - float(pred.get("energy_cost_inr", 0.0)), 2),
+            "energy_delta_kwh": round(float(actual_kpis.get("total_energy_kwh", 0.0)) - float(pred.get("total_energy_kwh", 0.0)), 3),
+        }
+    return {
+        "plan_id": plan["plan_id"],
+        "version": plan.get("version", 1),
+        "stale": stale,
+        "expected_fingerprint": expected_fp,
+        "current_fingerprint": current_fingerprint,
+        "deviations": deviations,
+        "replan_recommended": stale,
+    }
 
-    def __init__(self, base_dir: Path = Path("runs/api/plans")) -> None:
+
+class PlanStore:
+    """SQLite + JSON file store for the Fleet Manager plan approval & idempotency lifecycle."""
+
+    def __init__(self, base_dir: Path = Path("runs/api/plans"), db_path: Optional[Path] = None) -> None:
+        from voltfleet.api.security import SQLitePlanPersistence
+
         self.base_dir = base_dir
         self.base_dir.mkdir(parents=True, exist_ok=True)
+        self.db = SQLitePlanPersistence(db_path or (base_dir.parent / "voltfleet.db"))
 
     def save(self, plan: Dict[str, Any]) -> None:
+        self.db.save_plan(plan)
         with (self.base_dir / f"{plan['plan_id']}.json").open("w", encoding="utf-8") as f:
             json.dump(plan, f)
 
     def load(self, plan_id: str) -> Optional[Dict[str, Any]]:
+        db_plan = self.db.load_plan(plan_id)
+        if db_plan is not None:
+            return db_plan
         p = self.base_dir / f"{plan_id}.json"
         if not p.exists():
             return None
         with p.open("r", encoding="utf-8") as f:
             return json.load(f)
+
+    def get_idempotent_dispatch(self, key: str) -> Optional[Dict[str, Any]]:
+        return self.db.get_idempotent_dispatch(key)
+
+    def save_idempotent_dispatch(self, key: str, plan_id: str, response: Dict[str, Any]) -> None:
+        self.db.save_idempotent_dispatch(key, plan_id, response)

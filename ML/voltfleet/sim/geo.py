@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 import numpy as np
 
@@ -29,6 +29,7 @@ class NagpurGeo:
         self.node_ids: np.ndarray = np.asarray(npz["node_ids"], dtype=np.int64)
 
         self.geo_mode: str = self.places["geo_mode"]
+        self.approximate_geography: bool = self.geo_mode != "osm"
         self.hubs: List[Dict[str, Any]] = self.places["hubs"]
         self.chargers: List[Dict[str, Any]] = self.places["chargers"]
         self.customers: List[Dict[str, Any]] = self.places["customers"]
@@ -83,7 +84,7 @@ class NagpurGeo:
 
     @lru_cache(maxsize=4096)
     def route_polyline(self, from_key: int, to_key: int) -> List[List[float]]:
-        """Return display polyline [[lat, lon], ...] between two key nodes (API only)."""
+        """Return display polyline [[lat, lon], ...] between two key nodes (lazily cached)."""
         c_from = list(self.coords(from_key))
         c_to = list(self.coords(to_key))
         if from_key == to_key:
@@ -101,3 +102,34 @@ class NagpurGeo:
             except Exception:
                 pass
         return [c_from, c_to]
+
+    def route_avoiding_closures(
+        self,
+        from_key: int,
+        to_key: int,
+        closed_edges: Optional[Iterable[Tuple[int, int]]] = None,
+    ) -> Tuple[float, float, List[List[float]]]:
+        """Return (dist_km, time_min, polyline) rerouting around closed graph edges if OSM graph is loaded."""
+        if not closed_edges:
+            return self.dist(from_key, to_key), self.time(from_key, to_key), self.route_polyline(from_key, to_key)
+        g = self._load_graph_if_available()
+        if g is not None:
+            try:
+                import networkx as nx
+
+                closed_set = {(int(u), int(v)) for u, v in closed_edges}
+                g_open = g.edge_subgraph([(u, v, k) for u, v, k in g.edges(keys=True) if (u, v) not in closed_set])
+                src_osm = int(self.node_ids[from_key])
+                dst_osm = int(self.node_ids[to_key])
+                path = nx.shortest_path(g_open, src_osm, dst_osm, weight="travel_time")
+                dist_m = 0.0
+                time_s = 0.0
+                for a, b in zip(path[:-1], path[1:]):
+                    best_edge = min(g_open[a][b].values(), key=lambda d: float(d.get("travel_time", 1.0)))
+                    dist_m += float(best_edge.get("length", 0.0))
+                    time_s += float(best_edge.get("travel_time", 0.0))
+                poly = [[float(g.nodes[n]["y"]), float(g.nodes[n]["x"])] for n in path]
+                return dist_m / 1000.0, time_s / 60.0, poly
+            except Exception:
+                pass
+        return self.dist(from_key, to_key), self.time(from_key, to_key), self.route_polyline(from_key, to_key)

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import csv
+import io
 import os
 import time
 import uuid
@@ -9,13 +11,14 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
 from datetime import datetime
 
 from voltfleet.api.runs import RunStore, build_timeseries, derive_driver_state
+from voltfleet.api.security import RequestContextMiddleware, authorize_request
 from voltfleet.api.schemas import (
     AddJobRequest,
     CompareRequest,
@@ -38,6 +41,7 @@ from voltfleet.planners.heuristic import HeuristicPlanner
 from voltfleet.planners.nearest import NearestPlanner
 from voltfleet.planners.ppo_policy import PPOPlanner
 from voltfleet.planners.random_valid import RandomValidPlanner
+from voltfleet.planners.rolling_horizon import RollingHorizonPlanner
 from voltfleet.rl.human_feedback import (
     FEEDBACK_FILE,
     adapt_ppo_from_feedback,
@@ -47,8 +51,21 @@ from voltfleet.rl.human_feedback import (
 from voltfleet.sim.config import VoltFleetConfig, load_config
 from voltfleet.sim.engine import FleetSimulator
 from voltfleet.sim.geo import NagpurGeo
-from voltfleet.sim.planner_engine import PlanStatus, PlanStore, build_plan_preview, format_clock
-from voltfleet.sim.scenario import Scenario, ScenarioGenerator
+from voltfleet.sim.planner_engine import (
+    PlanStatus,
+    PlanStore,
+    build_plan_preview,
+    format_clock,
+    reconcile_plan_against_state,
+)
+from voltfleet.sim.scenario import JobSpec, Scenario, ScenarioGenerator
+from voltfleet.sim.state_engine import (
+    EventStore,
+    TypedEvent,
+    build_canonical_fleet_state,
+    build_provenance,
+    replay_events,
+)
 
 
 class AppState:
@@ -57,6 +74,7 @@ class AppState:
     gen: ScenarioGenerator
     store: RunStore
     plan_store: PlanStore
+    event_store: EventStore
     sessions: SessionManager
     ppo_planner: Optional[PPOPlanner] = None
     model_path: Optional[str] = None
@@ -74,11 +92,18 @@ def _find_default_model() -> tuple[Optional[Path], Optional[Path]]:
 
     runs_dir = Path("runs")
     if runs_dir.exists():
-        candidates = sorted(runs_dir.glob("*/best_model.zip"), key=lambda p: p.stat().st_mtime, reverse=True)
+        candidates = sorted(
+            (p for p in runs_dir.rglob("best_model.zip") if "ablations" not in p.parts),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
         if candidates:
             m = candidates[0]
-            v = m.parent / "best_vecnormalize.pkl"
-            return m, v if v.exists() else None
+            for vn in ("best_vecnormalize.pkl", "vecnorm.pkl", "final_vecnormalize.pkl"):
+                v = m.parent / vn
+                if v.exists():
+                    return m, v
+            return m, None
     return None, None
 
 
@@ -90,7 +115,12 @@ async def lifespan(app: FastAPI):
     state.geo = NagpurGeo(data_dir)
     state.gen = ScenarioGenerator(state.geo, state.cfg)
     state.store = RunStore()
-    state.plan_store = PlanStore()
+    db_override = os.environ.get("VOLTFLEET_DB_PATH")
+    state.plan_store = PlanStore(db_path=Path(db_override) if db_override else None)
+    events_path = os.environ.get("VOLTFLEET_EVENTS_PATH") or (
+        str(Path(db_override).parent / "events.jsonl") if db_override else "runs/api/events.jsonl"
+    )
+    state.event_store = EventStore(Path(events_path))
     state.sessions = SessionManager()
     state.feedback_path = Path(os.environ.get("VOLTFLEET_FEEDBACK_PATH", str(FEEDBACK_FILE)))
 
@@ -111,6 +141,7 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+app.add_middleware(RequestContextMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -133,6 +164,8 @@ def _get_planner(policy: str, seed: int, allow_fallback: bool = False, is_eval: 
             status_code=403,
             detail=f"Production endpoints use central PPO only. Use /compare for baseline evaluation or pass allow_fallback=true for explicit fallback '{policy}'.",
         )
+    if policy == "rolling_horizon":
+        return RollingHorizonPlanner(oracle=False)
     if policy == "nearest":
         return NearestPlanner()
     if policy == "heuristic":
@@ -196,6 +229,8 @@ def _execute_episode(policy: str, scen: Scenario, allow_fallback: bool = False, 
         "run_id": f"run_{policy}_{scen.seed}_{uuid.uuid4().hex[:6]}",
         "policy": policy,
         "seed": scen.seed,
+        "geo_mode": state.geo.geo_mode,
+        "approximate_geography": state.geo.approximate_geography,
         "fallback_mode": bool(policy != "ppo" and allow_fallback),
         "inference_ms_mean": round(mean_ms, 4),
         "kpis": kpis,
@@ -205,11 +240,17 @@ def _execute_episode(policy: str, scen: Scenario, allow_fallback: bool = False, 
 
 @app.get("/health", response_model=HealthResponse)
 def health() -> HealthResponse:
+    from voltfleet.sim.traffic import TrafficModel
+
+    t_source = TrafficModel(state.cfg.traffic).source_tag
     return HealthResponse(
         status="ok",
         model_loaded=state.ppo_planner is not None,
         model_path=state.model_path,
         geo_mode=state.geo.geo_mode,
+        approximate_geography=state.geo.approximate_geography,
+        energy_mode=state.cfg.energy.mode,
+        traffic_source=t_source,
         simulated_data=True,
     )
 
@@ -293,7 +334,7 @@ def get_run_timeseries(run_id: str) -> Dict[str, Any]:
 @app.post("/compare")
 def compare_policies(req: CompareRequest) -> Dict[str, Any]:
     scen = _resolve_scenario(req.scenario_id, req.seed, req.num_vans, req.num_jobs)
-    policies = ["nearest", "heuristic", "random"]
+    policies = ["nearest", "heuristic", "rolling_horizon", "random"]
     if state.ppo_planner is not None:
         policies.append("ppo")
 
@@ -454,7 +495,7 @@ def override_live_assignment(session_id: str, req: LiveOverrideRequest) -> Dict[
         raise HTTPException(status_code=404, detail="Unknown job_id")
     job = sim.jobs[req.job_id]
     if not sim.is_job_feasible(van, job):
-        raise HTTPException(status_code=422, detail=f"Unsafe override: {req.van_id} cannot safely complete {req.job_id} with 15% reserve")
+        raise HTTPException(status_code=422, detail=f"Unsafe override: {req.van_id} cannot safely complete {req.job_id} with planning reserve")
 
     if sim.pending_decision_van_id == req.van_id:
         recorded = False
@@ -496,9 +537,13 @@ def disrupt_session(session_id: str, req: DisruptRequest) -> Dict[str, Any]:
 
     if req.type == "breakdown":
         vid = req.van_id or sim.van_order[0]
+        if vid not in sim.vans:
+            raise HTTPException(status_code=404, detail=f"Unknown van_id '{vid}'")
         sim.inject_event("van_breakdown", van_id=vid, duration_min=req.duration_min)
     elif req.type == "charger_outage":
         cid = req.charger_id or sim.charger_order[0]
+        if cid not in sim.chargers:
+            raise HTTPException(status_code=404, detail=f"Unknown charger_id '{cid}'")
         sim.inject_event("charger_outage", charger_id=cid, duration_min=req.duration_min)
     elif req.type == "traffic":
         zone = req.zone if req.zone is not None else 0
@@ -508,10 +553,16 @@ def disrupt_session(session_id: str, req: DisruptRequest) -> Dict[str, Any]:
         sim.inject_event("road_closure", zone=zone, detour_factor=req.factor or 1.6, duration_min=req.duration_min)
     elif req.type == "urgent_job":
         drop = req.drop_node if req.drop_node is not None else state.geo.customer_keys[0]
+        if not (0 <= int(drop) < state.geo.dist_km.shape[0]):
+            raise HTTPException(status_code=422, detail=f"Invalid drop_node {drop}")
         sim.inject_event("urgent_job", drop_node=drop, weight=req.weight, deadline_in_min=req.deadline_in_min)
     elif req.type == "battery_drop":
         vid = req.van_id or sim.van_order[0]
+        if vid not in sim.vans:
+            raise HTTPException(status_code=404, detail=f"Unknown van_id '{vid}'")
         sim.inject_event("battery_drop", van_id=vid, drop_frac=req.drop_frac)
+    else:
+        raise HTTPException(status_code=422, detail=f"Unsupported disruption type '{req.type}'")
 
     return state.sessions.advance(sess, steps=1)
 
@@ -620,19 +671,177 @@ async def ws_session(websocket: WebSocket, session_id: str) -> None:
         pass
 
 
-# --- Fleet Manager Approval Workflow (Central PPO -> Preview -> Approve/Modify/Reject -> Dispatch) ---
+@app.get("/sessions/{session_id}/canonical")
+def get_session_canonical_state(
+    session_id: str,
+    stale_after_sec: float = Query(default=120.0, ge=1.0),
+) -> Dict[str, Any]:
+    """Return canonical fleet state + data quality + provenance for a live session."""
+    sess = state.sessions.get(session_id)
+    if sess is None:
+        raise HTTPException(status_code=404, detail=f"Session {session_id} not found or expired")
+    sim = sess.env.sim if sess.policy_name == "ppo" else sess.sim
+    assert sim is not None
+    cstate = build_canonical_fleet_state(sim, operation_mode="simulation", stale_threshold_sec=stale_after_sec)
+    out = cstate.to_dict()
+    out["provenance"] = build_provenance(
+        state.cfg,
+        state.geo.geo_mode,
+        sim.traffic.source_tag,
+        sess.policy_name,
+        sim.scenario.seed,
+        operation_mode="simulation",
+    )
+    return out
+
+
+@app.get("/sessions/{session_id}/driver/{van_id}")
+def get_session_driver_view(session_id: str, van_id: str) -> Dict[str, Any]:
+    """Frontend-ready driver endpoint returning live route, SoC, parcel custody, and polyline for one van."""
+    sess = state.sessions.get(session_id)
+    if sess is None:
+        raise HTTPException(status_code=404, detail=f"Session {session_id} not found or expired")
+    sim = sess.env.sim if sess.policy_name == "ppo" else sess.sim
+    assert sim is not None
+    if van_id not in sim.vans:
+        raise HTTPException(status_code=404, detail=f"Vehicle {van_id} not found in session {session_id}")
+    van = sim.vans[van_id]
+    free_t, end_node, end_soc = sim.predict_van_availability(van)
+    poly = state.geo.route_polyline(van.leg_from_key, van.leg_to_key) if van.leg_from_key != van.leg_to_key else [list(state.geo.coords(van.node_key))]
+    active_job = None
+    if van.current_job_id and van.current_job_id in sim.jobs:
+        j = sim.jobs[van.current_job_id]
+        active_job = {
+            "job_id": j.id,
+            "status": j.status,
+            "weight_kg": j.weight_kg,
+            "picked_up": j.picked_up,
+            "deadline_clock": format_clock(j.deadline),
+            "pickup": list(state.geo.coords(j.pickup_key)),
+            "drop": list(state.geo.coords(j.drop_key)),
+        }
+    return {
+        "session_id": session_id,
+        "t": round(sim.t, 2),
+        "clock_str": format_clock(sim.t),
+        "van_id": van.id,
+        "van_type": van.van_type,
+        "state": van.state,
+        "lat": round(van.current_lat, 6),
+        "lon": round(van.current_lon, 6),
+        "soc_pct": round(van.soc * 100.0, 1),
+        "energy_kwh": round(van.energy_kwh, 2),
+        "usable_capacity_kwh": round(van.usable_capacity_kwh, 2),
+        "current_payload_kg": round(van.current_payload_kg, 1),
+        "payload_capacity_kg": round(van.payload_kg, 1),
+        "leg_remaining_km": round(van.leg_remaining_km, 2),
+        "predicted_free_clock": format_clock(free_t),
+        "predicted_end_soc_pct": round(end_soc * 100.0, 1),
+        "active_job": active_job,
+        "target_charger_id": van.target_charger_id,
+        "route_polyline": poly,
+        "geo_mode": state.geo.geo_mode,
+        "approximate_geography": state.geo.approximate_geography,
+        "simulated_data": True,
+    }
+
+
+@app.post("/orders/import-csv")
+def import_orders_csv(request: Request, payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Import delivery orders from CSV text (`job_id,pickup_hub_idx,drop_node,weight_kg,release_time,deadline,priority,divisible`) into a scenario."""
+    authorize_request(request, "propose")
+    csv_text = str(payload.get("csv_text", "")).strip()
+    if not csv_text:
+        raise HTTPException(status_code=422, detail="Empty csv_text")
+    seed = int(payload.get("seed", 42))
+    num_vans = int(payload.get("num_vans", 6))
+    base_scen = state.gen.generate(seed=seed, num_vans=num_vans, num_jobs=1)
+
+    reader = csv.DictReader(io.StringIO(csv_text))
+    jobs: List[JobSpec] = []
+    seen_ids: set[str] = set()
+    for idx, row in enumerate(reader):
+        jid = (row.get("job_id") or f"CSV_{idx + 1:03d}").strip()
+        if jid in seen_ids:
+            raise HTTPException(status_code=422, detail=f"Duplicate job_id '{jid}' in CSV")
+        seen_ids.add(jid)
+        hub_idx = int(row.get("pickup_hub_idx", 0)) % len(state.geo.hub_keys)
+        drop_idx = int(row.get("drop_node", state.geo.customer_keys[idx % len(state.geo.customer_keys)]))
+        if not (0 <= drop_idx < state.geo.dist_km.shape[0]):
+            raise HTTPException(status_code=422, detail=f"Invalid drop_node {drop_idx} for {jid}")
+        weight_kg = float(row.get("weight_kg", 50.0))
+        if weight_kg <= 0.0 or weight_kg > 5000.0:
+            raise HTTPException(status_code=422, detail=f"Invalid weight_kg {weight_kg} for {jid}")
+        rel_t = float(row.get("release_time", 0.0))
+        dead_t = float(row.get("deadline", 240.0))
+        if dead_t < rel_t:
+            raise HTTPException(status_code=422, detail=f"Deadline < release_time for {jid}")
+        prio = str(row.get("priority", "normal")).strip().lower()
+        if prio not in ("normal", "urgent"):
+            prio = "normal"
+        div = str(row.get("divisible", "false")).strip().lower() in ("true", "1", "yes")
+        jobs.append(
+            JobSpec(
+                id=jid,
+                pickup_key=state.geo.hub_keys[hub_idx],
+                drop_key=drop_idx,
+                weight_kg=weight_kg,
+                release_time=rel_t,
+                deadline=dead_t,
+                priority=prio,
+                divisible=div,
+            )
+        )
+    if not jobs:
+        raise HTTPException(status_code=422, detail="No order rows found in CSV")
+
+    base_scen.jobs = jobs
+    base_scen.metadata["imported_csv"] = True
+    base_scen.metadata["num_jobs"] = len(jobs)
+    sid = state.store.save_scenario(base_scen)
+    return {"scenario_id": sid, "num_jobs": len(jobs), "num_vans": len(base_scen.vans), "seed": seed}
+
+
+# --- Fleet Manager Approval Workflow (Propose -> Validate -> Approve -> Dispatch -> Reconcile) ---
+
+
+def _record_plan_event(event_type: str, plan_id: str, payload: Dict[str, Any]) -> None:
+    state.event_store.append(
+        TypedEvent(
+            event_id=f"{event_type}_{plan_id}_{uuid.uuid4().hex[:8]}",
+            event_type=event_type,
+            sim_t_min=0.0,
+            wall_timestamp=datetime.now().isoformat(),
+            entity_id=plan_id,
+            payload=payload,
+            source="synthetic",
+        )
+    )
 
 
 @app.post("/plans/propose")
-def propose_plan(req: PlanProposeRequest) -> Dict[str, Any]:
-    if state.ppo_planner is None:
-        raise HTTPException(status_code=503, detail="Central PPO model not loaded.")
+def propose_plan(
+    request: Request,
+    req: PlanProposeRequest,
+    allow_fallback: bool = Query(default=False),
+) -> Dict[str, Any]:
+    authorize_request(request, "propose")
+    planner = state.ppo_planner
+    degraded = False
+    if planner is None:
+        if not allow_fallback:
+            raise HTTPException(status_code=503, detail="Central PPO model not loaded (pass ?allow_fallback=true for degraded RollingHorizon mode).")
+        planner = RollingHorizonPlanner(oracle=False)
+        degraded = True
     scen = _resolve_scenario(req.scenario_id, req.seed, req.num_vans, req.num_jobs)
     plan = build_plan_preview(
-        scen, state.geo, state.cfg, state.ppo_planner, feedback_path=state.feedback_path
+        scen, state.geo, state.cfg, planner, feedback_path=state.feedback_path
     )
+    if degraded:
+        plan["dispatch_mode"] = "degraded_fallback"
     plan["scenario"] = scen.to_dict()
     state.plan_store.save(plan)
+    _record_plan_event("PlanProposed", plan["plan_id"], {"version": plan.get("version", 1), "seed": scen.seed, "degraded": degraded})
     return {k: v for k, v in plan.items() if k != "scenario"}
 
 
@@ -645,9 +854,20 @@ def get_plan(plan_id: str) -> Dict[str, Any]:
 
 
 @app.post("/plans/{plan_id}/modify")
-def modify_plan(plan_id: str, req: PlanModifyRequest) -> Dict[str, Any]:
-    if state.ppo_planner is None:
-        raise HTTPException(status_code=503, detail="Central PPO model not loaded.")
+def modify_plan(
+    request: Request,
+    plan_id: str,
+    req: PlanModifyRequest,
+    allow_fallback: bool = Query(default=False),
+) -> Dict[str, Any]:
+    authorize_request(request, "modify")
+    planner = state.ppo_planner
+    degraded = False
+    if planner is None:
+        if not allow_fallback:
+            raise HTTPException(status_code=503, detail="Central PPO model not loaded (pass ?allow_fallback=true for degraded RollingHorizon mode).")
+        planner = RollingHorizonPlanner(oracle=False)
+        degraded = True
     existing = state.plan_store.load(plan_id)
     if existing is None:
         raise HTTPException(status_code=404, detail=f"Plan {plan_id} not found")
@@ -659,7 +879,7 @@ def modify_plan(plan_id: str, req: PlanModifyRequest) -> Dict[str, Any]:
         scen,
         state.geo,
         state.cfg,
-        state.ppo_planner,
+        planner,
         overrides=req.overrides,
         sequence_overrides=req.sequence_overrides,
         plan_id=plan_id,
@@ -667,20 +887,34 @@ def modify_plan(plan_id: str, req: PlanModifyRequest) -> Dict[str, Any]:
         baseline_sequences=existing.get("baseline_sequences"),
         feedback_path=state.feedback_path,
     )
+    if degraded:
+        updated["dispatch_mode"] = "degraded_fallback"
+    updated["version"] = int(existing.get("version", 1)) + 1
     updated["scenario"] = existing["scenario"]
     if not updated["validation"]["valid"]:
         raise HTTPException(status_code=422, detail=updated["validation"])
     state.plan_store.save(updated)
+    _record_plan_event("PlanModified", plan_id, {"version": updated["version"]})
     return {k: v for k, v in updated.items() if k != "scenario"}
 
 
 @app.post("/plans/{plan_id}/approve")
-def approve_plan(plan_id: str) -> Dict[str, Any]:
+def approve_plan(
+    request: Request,
+    plan_id: str,
+    expected_fingerprint: Optional[str] = Query(default=None),
+) -> Dict[str, Any]:
+    authorize_request(request, "approve")
     plan = state.plan_store.load(plan_id)
     if plan is None:
         raise HTTPException(status_code=404, detail=f"Plan {plan_id} not found")
+    if expected_fingerprint is not None and plan.get("state_fingerprint") != expected_fingerprint:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Stale approval rejected: expected fingerprint {expected_fingerprint}, got {plan.get('state_fingerprint')}",
+        )
     if plan["status"] == PlanStatus.APPROVED.value:
-        return {"plan_id": plan_id, "status": plan["status"]}
+        return {"plan_id": plan_id, "status": plan["status"], "version": plan.get("version", 1)}
     if plan["status"] not in (PlanStatus.READY_FOR_REVIEW.value, PlanStatus.MODIFIED.value):
         raise HTTPException(status_code=409, detail=f"Cannot approve plan in status {plan['status']}")
     if not plan["validation"]["valid"]:
@@ -688,11 +922,18 @@ def approve_plan(plan_id: str) -> Dict[str, Any]:
     plan["status"] = PlanStatus.APPROVED.value
     plan["updated_at"] = datetime.now().isoformat()
     state.plan_store.save(plan)
-    return {"plan_id": plan_id, "status": plan["status"]}
+    _record_plan_event("PlanApproved", plan_id, {"version": plan.get("version", 1)})
+    return {
+        "plan_id": plan_id,
+        "status": plan["status"],
+        "version": plan.get("version", 1),
+        "state_fingerprint": plan.get("state_fingerprint"),
+    }
 
 
 @app.post("/plans/{plan_id}/reject")
-def reject_plan(plan_id: str, req: PlanRejectRequest) -> Dict[str, Any]:
+def reject_plan(request: Request, plan_id: str, req: PlanRejectRequest) -> Dict[str, Any]:
+    authorize_request(request, "reject")
     plan = state.plan_store.load(plan_id)
     if plan is None:
         raise HTTPException(status_code=404, detail=f"Plan {plan_id} not found")
@@ -702,19 +943,34 @@ def reject_plan(plan_id: str, req: PlanRejectRequest) -> Dict[str, Any]:
     plan["rejection_reason"] = req.reason
     plan["updated_at"] = datetime.now().isoformat()
     state.plan_store.save(plan)
+    _record_plan_event("PlanRejected", plan_id, {"reason": req.reason})
     return {"plan_id": plan_id, "status": plan["status"], "reason": req.reason}
 
 
 @app.post("/plans/{plan_id}/dispatch")
-def dispatch_plan(plan_id: str) -> Dict[str, Any]:
+def dispatch_plan(
+    request: Request,
+    plan_id: str,
+    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
+) -> Dict[str, Any]:
+    authorize_request(request, "dispatch")
+    if idempotency_key:
+        cached = state.plan_store.get_idempotent_dispatch(idempotency_key)
+        if cached is not None:
+            return cached
+
     plan = state.plan_store.load(plan_id)
     if plan is None:
         raise HTTPException(status_code=404, detail=f"Plan {plan_id} not found")
-    if plan["status"] != PlanStatus.APPROVED.value:
+    if plan["status"] == PlanStatus.DISPATCHED.value and idempotency_key:
+        # Idempotent replay if already dispatched
+        pass
+    elif plan["status"] != PlanStatus.APPROVED.value:
         raise HTTPException(
             status_code=409,
             detail=f"Only APPROVED plans can be dispatched (current status: {plan['status']})",
         )
+
     plan["status"] = PlanStatus.DISPATCHED.value
     plan["updated_at"] = datetime.now().isoformat()
     state.plan_store.save(plan)
@@ -727,7 +983,41 @@ def dispatch_plan(plan_id: str) -> Dict[str, Any]:
         }
         for vp in plan["vehicle_plans"]
     }
-    return {"plan_id": plan_id, "status": plan["status"], "vehicle_instructions": instructions}
+    resp = {
+        "plan_id": plan_id,
+        "version": plan.get("version", 1),
+        "status": plan["status"],
+        "dispatch_mode": plan.get("dispatch_mode", "simulated"),
+        "vehicle_instructions": instructions,
+    }
+    if idempotency_key:
+        state.plan_store.save_idempotent_dispatch(idempotency_key, plan_id, resp)
+    _record_plan_event("PlanDispatched", plan_id, {"version": plan.get("version", 1), "idempotency_key": idempotency_key})
+    return resp
+
+
+@app.post("/plans/{plan_id}/reconcile")
+def reconcile_plan(plan_id: str, session_id: Optional[str] = Query(default=None)) -> Dict[str, Any]:
+    """Reconcile a plan's expected state & KPIs against current live session or scenario state."""
+    plan = state.plan_store.load(plan_id)
+    if plan is None:
+        raise HTTPException(status_code=404, detail=f"Plan {plan_id} not found")
+    if session_id:
+        sess = state.sessions.get(session_id)
+        if sess is None:
+            raise HTTPException(status_code=404, detail=f"Session {session_id} not found or expired")
+        sim = sess.env.sim if sess.policy_name == "ppo" else sess.sim
+        assert sim is not None
+        fp = build_canonical_fleet_state(sim).state_fingerprint
+        return reconcile_plan_against_state(plan, fp, actual_kpis=sim.get_kpis())
+    return reconcile_plan_against_state(plan, plan.get("state_fingerprint", ""))
+
+
+@app.get("/events")
+def get_audit_events() -> Dict[str, Any]:
+    """Return append-only typed audit events and reconstructed replay state."""
+    events = state.event_store.list_events()
+    return {"events": events[-100:], "replay": replay_events(events)}
 
 
 @app.get("/ai/feedback")
@@ -741,8 +1031,9 @@ def get_feedback_stats() -> Dict[str, Any]:
 
 
 @app.post("/ai/learn-from-feedback")
-def learn_from_human_feedback(req: LearnFeedbackRequest) -> Dict[str, Any]:
+def learn_from_human_feedback(request: Request, req: LearnFeedbackRequest) -> Dict[str, Any]:
     """Fine-tune the central PPO policy from recorded owner overrides (KL-anchored to trial-and-error RL)."""
+    authorize_request(request, "learn")
     if state.ppo_planner is None:
         raise HTTPException(status_code=503, detail="Central PPO model not loaded.")
     result = adapt_ppo_from_feedback(
