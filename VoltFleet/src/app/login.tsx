@@ -1,4 +1,5 @@
 import Constants from 'expo-constants';
+import { Link } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
 import {
   AlertCircle,
@@ -41,8 +42,8 @@ const ROLE_COPY: Record<
   }
 > = {
   driver: {
-    idLabel: 'Driver ID or Phone',
-    idPlaceholder: 'DRV-104 or +91 98765 43210',
+    idLabel: 'Driver ID',
+    idPlaceholder: 'DRV-104',
     ctaLabel: 'Sign In as Driver',
     hint: 'Drivers access assigned deliveries, live EV battery, and optimized routes.',
   },
@@ -64,6 +65,7 @@ export default function LoginScreen() {
   const { signIn, isSigningIn } = useAuth();
 
   const [role, setRole] = useState<UserRole>('driver');
+  const [companyId, setCompanyId] = useState('');
   const [driverId, setDriverId] = useState('');
   const [managerId, setManagerId] = useState('');
   const [password, setPassword] = useState('');
@@ -96,7 +98,11 @@ export default function LoginScreen() {
   const handleSubmit = async () => {
     if (isSigningIn) return;
     setError(null);
-    const result = await signIn(role, currentIdentifier, password);
+    if (isDriver && !companyId.trim()) {
+      setError('Please enter your Company ID.');
+      return;
+    }
+    const result = await signIn(role, currentIdentifier, password, companyId);
     if (!result.ok) {
       setError(result.error);
     }
@@ -131,6 +137,37 @@ export default function LoginScreen() {
               <RoleSwitcher value={role} onChange={handleRoleChange} disabled={isSigningIn} />
 
               <View style={styles.form}>
+                {isDriver ? (
+                  <View style={styles.fieldGroup}>
+                    <Text style={styles.fieldLabel}>Company ID</Text>
+                    <View
+                      style={[
+                        styles.inputWrapper,
+                        focusedField === 'id' && companyId.length === 0 && styles.inputWrapperFocused,
+                      ]}>
+                      <ShieldCheck
+                        size={18}
+                        strokeWidth={2}
+                        color={companyId ? Palette.primary : Palette.inkSubtle}
+                      />
+                      <TextInput
+                        value={companyId}
+                        onChangeText={(text) => {
+                          setCompanyId(text);
+                          if (error) setError(null);
+                        }}
+                        placeholder="VF-IND-8K2P9X"
+                        placeholderTextColor={Palette.inkSubtle}
+                        autoCapitalize="characters"
+                        autoCorrect={false}
+                        returnKeyType="next"
+                        editable={!isSigningIn}
+                        accessibilityLabel="Company ID"
+                        style={styles.input}
+                      />
+                    </View>
+                  </View>
+                ) : null}
                 {/* Identifier Field */}
                 <View style={styles.fieldGroup}>
                   <Text style={styles.fieldLabel}>{copy.idLabel}</Text>
@@ -270,6 +307,13 @@ export default function LoginScreen() {
                 </View>
                 <Text style={styles.infoText}>{copy.hint}</Text>
               </View>
+              {role === 'manager' ? (
+                <Link href="/register" asChild>
+                  <Pressable accessibilityRole="link" style={styles.registerLink}>
+                    <Text style={styles.registerLinkText}>Register a new company</Text>
+                  </Pressable>
+                </Link>
+              ) : null}
             </View>
 
             {/* Footer */}
@@ -504,6 +548,16 @@ const styles = StyleSheet.create({
     lineHeight: 18,
     fontWeight: '400',
     color: Palette.inkSecondary,
+  },
+  registerLink: {
+    alignItems: 'center',
+    paddingVertical: 4,
+  },
+  registerLinkText: {
+    fontSize: 13,
+    lineHeight: 18,
+    fontWeight: '600',
+    color: Palette.primary,
   },
   footer: {
     alignItems: 'center',
