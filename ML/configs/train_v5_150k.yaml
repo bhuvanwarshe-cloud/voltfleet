@@ -1,0 +1,36 @@
+ppo:
+  n_envs: 8
+  n_steps: 1024
+  batch_size: 512
+  n_epochs: 10
+  gamma: 0.99
+  gae_lambda: 0.95
+  clip_range: 0.2
+  ent_coef: 0.01
+  lr_start: 0.00015
+  lr_end: 0.00003
+  vf_coef: 0.5
+  max_grad_norm: 0.5
+  target_kl: 0.03
+  net_arch_pi: [256, 256]
+  net_arch_vf: [256, 256]
+  eval_freq: 25000
+  n_eval_episodes: 20
+
+quick:
+  name: "quick_smoke"
+  timesteps: 50000
+  num_vans_range: [3, 3]
+  num_jobs_range: [10, 10]
+  num_chargers: 3
+  traffic_variation: false
+  disruption_prob: 0.0
+
+stages:
+  - name: "stage4_finetune_v5"
+    timesteps: 150000
+    num_vans_range: [3, 15]
+    num_jobs_range: [10, 100]
+    num_chargers: 9
+    traffic_variation: true
+    disruption_prob: 0.30

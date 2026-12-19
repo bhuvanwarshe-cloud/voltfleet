@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+runs/
+.pytest_cache/
+data/nagpur/nagpur.graphml

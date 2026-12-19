@@ -1,0 +1,116 @@
+# VoltFleet Nagpur Configuration (ALL VALUES ARE SIMULATED ASSUMPTIONS)
+
+city:
+  name: "Nagpur"
+  center_lat: 21.1458
+  center_lon: 79.0882
+  radius_km: 12.0
+  fallback_circuity_factor: 1.35
+  fallback_speed_kmh: 22.0
+  customer_points_per_area: 40
+  customer_area_radius_km: 1.2
+
+operating_day:
+  start_hour: 6       # 06:00 -> t = 0
+  end_hour: 22        # 22:00 -> t = 960
+  total_minutes: 960
+  pickup_load_min: 5.0
+  drop_service_min: 5.0
+
+# Fleet assumptions calibrated to typical Indian light commercial EVs
+fleet:
+  min_vans: 3
+  max_vans: 15
+  default_vans: 12
+  safe_reserve_frac: 0.15
+  charge_target_frac: 0.80
+  charger_margin_frac: 0.03
+  forced_charge_buffer_frac: 0.10  # forced charge if idle, no feasible job, SoC < reserve + 0.10
+  vehicle_types:
+    e-cargo-3w:
+      count: 5
+      battery_kwh: 10.0
+      base_kwh_per_km: 0.09
+      payload_kg: 500.0
+      max_dc_kw: 20.0
+      max_ac_kw: 3.3
+    small-e-van:
+      count: 5
+      battery_kwh: 21.0
+      base_kwh_per_km: 0.14
+      payload_kg: 750.0
+      max_dc_kw: 40.0
+      max_ac_kw: 7.2
+    e-van:
+      count: 2
+      battery_kwh: 40.0
+      base_kwh_per_km: 0.20
+      payload_kg: 1000.0
+      max_dc_kw: 60.0
+      max_ac_kw: 7.2
+
+energy:
+  payload_factor_kwh_per_km_kg: 0.00006  # assumption
+  temp_factor: 1.0
+
+traffic:
+  # Multipliers by time of day (minute from 06:00)
+  # 06:00-08:00 (0-120): 1.0
+  # 08:00-11:00 (120-300): 1.4
+  # 11:00-17:00 (300-660): 1.2
+  # 17:00-20:00 (660-840): 1.5
+  # 20:00-21:00 (840-900): 1.2
+  # 21:00-22:00 (900-960): 1.0
+  schedule:
+    - [0, 120, 1.0]
+    - [120, 300, 1.4]
+    - [300, 660, 1.2]
+    - [660, 840, 1.5]
+    - [840, 900, 1.2]
+    - [900, 960, 1.0]
+  incident_multiplier: 1.8
+
+tariff:
+  # INR per kWh (assumption)
+  night_inr_per_kwh: 6.0    # 22:00 - 06:00
+  day_inr_per_kwh: 8.0      # 06:00 - 18:00 (t=0..720)
+  peak_inr_per_kwh: 10.0    # 18:00 - 22:00 (t=720..960)
+  dc_premium_inr_per_kwh: 2.0
+
+charging:
+  taper_start_soc: 0.80
+  taper_end_power_frac: 0.25
+  useful_soc_limit: 0.95
+  charging_efficiency: 0.92
+
+stress:
+  deep_discharge_weight: 2.0
+  deep_discharge_threshold: 0.20
+  high_soc_weight: 1.0
+  high_soc_threshold: 0.90
+  dc_fast_weight: 0.5
+
+env:
+  k_jobs: 8
+  m_chargers: 4
+  hard_deadline: false
+  max_consecutive_waits: 6
+  wait_step_minutes: 10.0
+
+reward:
+  on_time_delivery: 25.0
+  late_delivery_base: 8.0
+  late_per_minute: 0.05
+  late_floor: -4.0
+  urgent_on_time_bonus: 10.0
+  failed_job_penalty: -35.0
+  energy_cost_per_inr: -0.18
+  energy_used_per_kwh: -0.80
+  queue_per_minute: -0.25
+  idle_wait_per_minute: -0.10
+  stress_per_unit: -1.0
+  peak_unneeded_charge_penalty: -5.0
+  forced_charge_penalty: -4.0
+  stranding_penalty: -1000.0
+  terminal_soc_bonus_per_pct: 0.2
+  terminal_soc_bonus_max: 5.0

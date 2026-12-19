@@ -1,0 +1,459 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>VoltFleet — Live EV Fleet Simulation (Simulated Data)</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <style>
+    * { box-sizing: border-box; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }
+    body { margin: 0; background: #0f172a; color: #e2e8f0; display: flex; flex-direction: column; height: 100vh; }
+    header { background: #1e293b; padding: 10px 16px; display: flex; align-items: center; justify-content: space-between; border-bottom: 1px solid #334155; }
+    .badge { background: #f59e0b; color: #0f172a; font-weight: 700; padding: 3px 8px; border-radius: 6px; font-size: 11px; margin-left: 8px; }
+    .pill-minor { background: #0369a1; color: #e0f2fe; padding: 2px 6px; border-radius: 4px; font-size: 10px; font-weight: 700; }
+    .pill-major { background: #b91c1c; color: #fee2e2; padding: 2px 6px; border-radius: 4px; font-size: 10px; font-weight: 700; }
+    .clock-pill { background: #0284c7; color: #fff; font-weight: 700; padding: 5px 12px; border-radius: 999px; font-size: 14px; }
+    .main { display: grid; grid-template-columns: 340px 1fr 420px; flex: 1; overflow: hidden; }
+    .panel { background: #1e293b; border-right: 1px solid #334155; padding: 12px; overflow-y: auto; }
+    .panel-right { border-right: none; border-left: 1px solid #334155; }
+    #map { width: 100%; height: 100%; }
+    h3 { margin: 12px 0 6px; font-size: 12px; text-transform: uppercase; letter-spacing: 0.05em; color: #94a3b8; }
+    label { font-size: 11px; color: #cbd5e1; display: block; margin-top: 6px; }
+    input, select, button { width: 100%; padding: 7px 9px; margin-top: 4px; border-radius: 6px; border: 1px solid #475569; background: #0f172a; color: #f8fafc; font-size: 12px; }
+    button { cursor: pointer; background: #2563eb; border: none; font-weight: 600; margin-top: 6px; }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    button.green { background: #16a34a; }
+    button.amber { background: #d97706; }
+    button.red { background: #dc2626; }
+    button.secondary { background: #334155; }
+    button.mini { width: auto; padding: 2px 7px; margin: 0 2px; font-size: 11px; background: #334155; }
+    .row { display: flex; gap: 6px; }
+    .row > * { flex: 1; }
+    .card { background: #0f172a; border: 1px solid #334155; border-radius: 8px; padding: 8px 10px; margin-top: 6px; font-size: 12px; line-height: 1.45; }
+    .kpi-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; margin-top: 6px; }
+    .kpi { background: #0f172a; border: 1px solid #334155; border-radius: 6px; padding: 6px; text-align: center; }
+    .kpi .v { font-size: 15px; font-weight: 700; color: #38bdf8; }
+    .kpi .l { font-size: 10px; color: #94a3b8; }
+    .bar { height: 6px; background: #334155; border-radius: 3px; overflow: hidden; margin-top: 4px; }
+    .bar > div { height: 100%; transition: width 0.25s; }
+    .log-item { font-size: 11px; padding: 5px 0; border-bottom: 1px solid #1e293b; color: #cbd5e1; }
+    .step-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; background: #1e293b; border: 1px solid #334155; border-radius: 6px; padding: 4px 7px; margin-top: 4px; font-size: 11px; }
+    .step-job { border-left: 3px solid #38bdf8; }
+    .step-chg { border-left: 3px solid #f59e0b; }
+    .muted { color: #94a3b8; font-size: 11px; }
+  </style>
+</head>
+<body>
+  <header>
+    <div><strong>VoltFleet</strong> — Live Central AI Fleet Game <span class="badge">SIMULATED DATA</span></div>
+    <div style="display:flex; gap:10px; align-items:center;">
+      <span id="aiStatus" style="font-size:12px; color:#94a3b8;">Checking AI...</span>
+      <span class="clock-pill" id="simClock">06:00 AM</span>
+    </div>
+  </header>
+
+  <div class="main">
+    <div class="panel">
+      <h3>1. Live Simulation Game</h3>
+      <div class="row">
+        <div><label>Seed</label><input id="seed" type="number" value="20001" /></div>
+        <div><label>Vans</label><input id="numVans" type="number" value="6" min="3" max="15" /></div>
+        <div><label>Orders</label><input id="numJobs" type="number" value="20" min="1" max="100" /></div>
+      </div>
+      <button onclick="startLiveGame()">Start New Live Day (Central PPO)</button>
+      <div class="row">
+        <button class="green" id="playBtn" onclick="togglePlay()" disabled>▶ Play</button>
+        <select id="speedSel">
+          <option value="2">1× (2m/tick)</option>
+          <option value="6" selected>3× (6m/tick)</option>
+          <option value="15">10× (15m/tick)</option>
+        </select>
+      </div>
+      <button class="secondary" id="addJobBtn" onclick="addDynamicJob()" disabled>+ Incoming Live Order Now</button>
+
+      <h3>2. Live Events &amp; Disruptions</h3>
+      <div class="row">
+        <button class="red" onclick="injectDisrupt('road_closure')">Road Closure</button>
+        <button class="red" onclick="injectDisrupt('charger_outage')">Charger Out</button>
+      </div>
+      <div class="row">
+        <button class="red" onclick="injectDisrupt('breakdown')">Breakdown</button>
+        <button class="amber" onclick="injectDisrupt('battery_drop')">Battery Drop</button>
+      </div>
+
+      <h3>3. Owner Plan Review &amp; AI Learning</h3>
+      <button class="secondary" onclick="proposePlan()">Preview Full-Day AI Plan</button>
+      <div class="card" id="planMeta">Click Preview to inspect &amp; reorder steps (e.g. Charge → Work vs Work → Charge) before dispatch.</div>
+      <div class="row">
+        <button class="green" id="approveBtn" onclick="approvePlan()" disabled>Approve</button>
+        <button class="red" id="rejectBtn" onclick="rejectPlan()" disabled>Reject</button>
+      </div>
+      <button class="amber" id="dispatchBtn" onclick="dispatchPlan()" disabled>Dispatch Approved Plan</button>
+
+      <div class="row" style="margin-top:6px;">
+        <input id="ovJob" placeholder="Job ID (e.g. J002)" />
+        <input id="ovVan" placeholder="Van ID (e.g. V02)" />
+      </div>
+      <div class="row">
+        <button class="secondary" id="modifyBtn" onclick="modifyPlan()" disabled>Apply Edits &amp; Revalidate</button>
+        <button class="secondary" onclick="trainFromEdits()">Learn From Edits</button>
+      </div>
+      <div class="card muted" id="feedbackInfo">
+        Main learning: Trial-and-Error PPO RL.<br/>
+        Production feedback: loading stats...
+      </div>
+    </div>
+
+    <div id="map"></div>
+
+    <div class="panel panel-right">
+      <h3>Live Fleet KPIs (<span id="futureCount">0 upcoming orders</span>)</h3>
+      <div class="kpi-grid" id="kpiGrid"></div>
+
+      <h3 id="fleetHeading">Fleet Vehicles (Click to Inspect)</h3>
+      <div id="vehicleList"></div>
+
+      <h3>Vehicle Journey &amp; Prediction</h3>
+      <div class="card" id="vehicleDetail">Start the simulation or preview a plan to inspect vehicles.</div>
+
+      <h3>Live Activity Feed</h3>
+      <div class="card" id="eventLog" style="max-height:220px; overflow-y:auto;"></div>
+    </div>
+  </div>
+
+  <script>
+    const map = L.map('map').setView([21.1458, 79.0882], 12);
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { attribution: '© OpenStreetMap' }).addTo(map);
+    const layer = L.layerGroup().addTo(map);
+
+    let sessionId = null, planId = null, planStatus = null, timer = null, selectedVan = null;
+    let events = [], latestState = null, currentPlan = null;
+    let pendingJobOverrides = {}, draftSequences = {};
+
+    async function init() {
+      const h = await (await fetch('/health')).json();
+      document.getElementById('aiStatus').textContent = h.model_loaded ? 'Central PPO Ready' : 'PPO Not Loaded';
+      const places = await (await fetch('/places')).json();
+      places.hubs.forEach(hub => L.marker([hub.lat, hub.lon]).addTo(map).bindPopup(`<b>${hub.id}: ${hub.name}</b>`));
+      renderKPIs({});
+      await refreshFeedbackInfo();
+    }
+
+    async function refreshFeedbackInfo() {
+      try {
+        const fb = await (await fetch('/ai/feedback')).json();
+        document.getElementById('feedbackInfo').innerHTML =
+          `<b>Main learning:</b> Trial-and-Error PPO RL<br/>` +
+          `<b>Production edits recorded:</b> ${fb.num_samples} ` +
+          `(<span class="pill-minor">Minor ${fb.minor_count || 0}</span> <span class="pill-major">Major ${fb.major_count || 0}</span>)`;
+      } catch (e) {}
+    }
+
+    function renderKPIs(k) {
+      const items = [
+        ['On-Time', ((k.on_time_rate || 0) * 100).toFixed(0) + '%'],
+        ['Cost', '₹' + (k.energy_cost_inr || 0).toFixed(0)],
+        ['Energy', (k.total_energy_kwh || 0).toFixed(1) + ' kWh'],
+        ['Queue', (k.charger_queue_minutes || 0).toFixed(0) + 'm'],
+        ['Done', `${k.done_jobs || 0}/${k.total_jobs || 0}`],
+        ['Strandings', k.strandings || 0],
+      ];
+      document.getElementById('kpiGrid').innerHTML = items.map(([l, v]) =>
+        `<div class="kpi"><div class="v">${v}</div><div class="l">${l}</div></div>`).join('');
+    }
+
+    async function startLiveGame() {
+      stopPlay();
+      const body = { seed: +seed.value, num_vans: +numVans.value, num_jobs: +numJobs.value, policy: 'ppo' };
+      const r = await fetch('/sessions', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(body) });
+      const d = await r.json();
+      if (!r.ok) { alert(d.detail); return; }
+      sessionId = d.session_id;
+      events = [];
+      fleetHeading.textContent = 'Fleet Vehicles (Click to Inspect)';
+      playBtn.disabled = false;
+      addJobBtn.disabled = false;
+      await refreshState();
+      togglePlay();
+    }
+
+    function togglePlay() {
+      if (timer) { stopPlay(); return; }
+      playBtn.textContent = '⏸ Pause';
+      timer = setInterval(async () => {
+        if (!sessionId) return;
+        const dt = +speedSel.value;
+        const r = await fetch(`/sessions/${sessionId}/tick?dt_min=${dt}`, { method: 'POST' });
+        const d = await r.json();
+        events.push(...(d.new_events || []));
+        await refreshState();
+        if (d.done) stopPlay();
+      }, 650);
+    }
+
+    function stopPlay() {
+      if (timer) { clearInterval(timer); timer = null; }
+      playBtn.textContent = '▶ Play';
+    }
+
+    async function addDynamicJob() {
+      if (!sessionId) return;
+      const r = await fetch(`/sessions/${sessionId}/add_job`, {
+        method: 'POST', headers: {'Content-Type':'application/json'},
+        body: JSON.stringify({ weight_kg: 95, deadline_in_min: 75, priority: 'urgent' })
+      });
+      const d = await r.json();
+      events.push({ t: d.t, type: 'new_order', van: '', reason: `Dynamic order ${d.job_id} arrived at ${d.clock_str}` });
+      await refreshState();
+    }
+
+    async function injectDisrupt(kind) {
+      if (!sessionId) return;
+      const d = await (await fetch(`/sessions/${sessionId}/disrupt`, {
+        method: 'POST', headers: {'Content-Type':'application/json'},
+        body: JSON.stringify({ type: kind, zone: 0, duration_min: 45 })
+      })).json();
+      events.push(...(d.new_events || []));
+      await refreshState();
+    }
+
+    async function refreshState() {
+      const s = await (await fetch(`/sessions/${sessionId}/state`)).json();
+      latestState = s;
+      simClock.textContent = s.clock_str + (s.done ? ' (END)' : '');
+      futureCount.textContent = `${s.future_jobs_remaining} upcoming orders`;
+      renderKPIs(s.kpis);
+      layer.clearLayers();
+
+      s.chargers.forEach(c => {
+        const col = c.operational ? '#22c55e' : '#ef4444';
+        L.circleMarker([c.lat, c.lon], {radius: 7, color: col, fillOpacity: 0.9}).addTo(layer)
+          .bindPopup(`<b>${c.id} ${c.name}</b><br>Plugs free: ${c.free_plugs}/${c.total_plugs} | Queue: ${c.queue.length}`);
+      });
+      s.jobs.forEach(j => {
+        const col = j.status === 'DONE' ? '#22c55e' : (j.status === 'FAILED' ? '#ef4444' : (j.status === 'ASSIGNED' ? '#38bdf8' : '#f59e0b'));
+        L.circleMarker(j.drop, {radius: 5, color: col, fillOpacity: 0.85}).addTo(layer)
+          .bindPopup(`<b>${j.id}</b> [${j.status}]<br>${j.weight_kg}kg | Due ${j.deadline_clock}`);
+      });
+      s.vehicles.forEach(v => {
+        const col = v.state === 'BROKEN' ? '#ef4444' : (v.state === 'CHARGING' ? '#f59e0b' : (v.state === 'IDLE' ? '#22c55e' : '#38bdf8'));
+        L.circleMarker([v.lat, v.lon], {radius: 9, color: '#fff', weight: 2, fillColor: col, fillOpacity: 1}).addTo(layer)
+          .bindPopup(`<b>${v.id}</b> (${v.state})<br>Battery: ${v.soc_pct}% | Rem: ${v.leg_remaining_km} km`);
+        if (v.current_job_id || v.target_charger_id) {
+          L.polyline([[v.lat, v.lon], v.predicted_end_coords], {color: col, dashArray: '5 5', weight: 2}).addTo(layer);
+        }
+      });
+
+      vehicleList.innerHTML = s.vehicles.map(v => {
+        const barCol = v.soc_pct < 25 ? '#ef4444' : (v.soc_pct < 50 ? '#f59e0b' : '#22c55e');
+        return `<div class="card" style="cursor:pointer" onclick="selectVan('${v.id}')">
+          <div style="display:flex;justify-content:space-between;"><b>${v.id} (${v.van_type})</b><span>${v.state}</span></div>
+          <div>Battery: <b>${v.soc_pct}%</b> | Load: ${v.current_payload_kg}/${v.payload_capacity_kg}kg | Free: ${v.predicted_free_clock}</div>
+          <div class="bar"><div style="width:${Math.min(100, v.soc_pct)}%;background:${barCol}"></div></div>
+        </div>`;
+      }).join('');
+
+      eventLog.innerHTML = events.slice(-25).reverse().map(e =>
+        `<div class="log-item"><b>${e.van || e.job || 'FLEET'}</b>: ${e.reason}</div>`).join('');
+      if (selectedVan) selectVan(selectedVan);
+    }
+
+    function selectVan(vid) {
+      selectedVan = vid;
+      const v = latestState?.vehicles.find(x => x.id === vid);
+      if (!v) return;
+      const hist = events.filter(e => e.van === vid).slice(-5).map(e => `<li>${e.reason}</li>`).join('');
+      vehicleDetail.innerHTML = `<b>${v.id}</b> [${v.state}] — ${v.soc_pct}% (${v.energy_kwh}/${v.usable_capacity_kwh} kWh)<br>
+        Remaining route: ${v.leg_remaining_km} km | Expected free: ${v.predicted_free_clock} (${v.predicted_end_soc_pct}% SoC)<br>
+        <ul>${hist || '<li>Standing by</li>'}</ul>`;
+    }
+
+    function updatePlanButtons() {
+      const canReview = planStatus === 'READY_FOR_REVIEW' || planStatus === 'MODIFIED';
+      approveBtn.disabled = !canReview;
+      rejectBtn.disabled = !canReview && planStatus !== 'APPROVED';
+      modifyBtn.disabled = !planId || planStatus === 'DISPATCHED';
+      dispatchBtn.disabled = planStatus !== 'APPROVED';
+    }
+
+    function renderPlanPreview(p) {
+      currentPlan = p;
+      planId = p.plan_id;
+      planStatus = p.status;
+      updatePlanButtons();
+
+      // Sync editable draft sequences from plan steps
+      draftSequences = {};
+      p.vehicle_plans.forEach(vp => {
+        draftSequences[vp.van_id] = (vp.steps || []).map(st => ({ kind: st.kind, target_id: st.target_id }));
+      });
+
+      const fbBadges = (p.edit_feedback_summary || []).map(ef => {
+        const cls = ef.severity === 'minor' ? 'pill-minor' : 'pill-major';
+        const label = ef.ai_agreed ? 'agreed' : `${ef.severity.toUpperCase()} (${ef.edit_type}, w=${ef.weight})`;
+        return `<span class="${cls}" style="margin-right:4px;">${ef.van_id}:${ef.target_id} → ${label}</span>`;
+      }).join(' ');
+
+      const warns = (p.validation?.warnings || []).length
+        ? `<div style="color:#fbbf24;margin-top:4px;">⚠ ${p.validation.warnings.join(' | ')}</div>` : '';
+
+      planMeta.innerHTML = `<b>${p.status}</b><br>${p.plan_summary_text}` +
+        (fbBadges ? `<div style="margin-top:5px;">${fbBadges}</div>` : '') + warns;
+
+      fleetHeading.textContent = 'Plan Editor — Reorder Steps (↑/↓) or Reassign';
+      renderPlanVehicleCards(p);
+      eventLog.innerHTML = (p.explanations || []).slice(0, 30).map(x => `<div class="log-item">${x}</div>`).join('');
+      renderKPIs(p.preview_kpis || {});
+    }
+
+    function renderPlanVehicleCards(p) {
+      vehicleList.innerHTML = p.vehicle_plans.map(vp => {
+        const steps = draftSequences[vp.van_id] || [];
+        const origSteps = vp.steps || [];
+        const stepHtml = steps.length
+          ? steps.map((st, idx) => {
+              const info = origSteps.find(x => x.kind === st.kind && x.target_id === st.target_id);
+              const cls = st.kind === 'charger' ? 'step-chg' : 'step-job';
+              const tag = st.kind === 'charger' ? `⚡ Charge @ ${st.target_id}` : `📦 Work ${st.target_id}`;
+              const timing = info ? `${info.start_clock}→${info.end_clock || '—'}` : 'edited';
+              return `<div class="step-row ${cls}">
+                <span><b>${idx + 1}.</b> ${tag} <span class="muted">(${timing})</span></span>
+                <span>
+                  <button class="mini" onclick="moveStep('${vp.van_id}', ${idx}, -1)" ${idx === 0 ? 'disabled' : ''}>↑</button>
+                  <button class="mini" onclick="moveStep('${vp.van_id}', ${idx}, 1)" ${idx === steps.length - 1 ? 'disabled' : ''}>↓</button>
+                </span>
+              </div>`;
+            }).join('')
+          : '<div class="muted">Standby (no steps)</div>';
+
+        return `<div class="card">
+          <div style="display:flex;justify-content:space-between;">
+            <b>${vp.van_id} (${vp.van_type})</b>
+            <span>${vp.start_soc_pct}% → ${vp.end_soc_pct}%</span>
+          </div>
+          <div class="muted">${vp.total_distance_km} km | ₹${vp.total_cost_inr} | ${vp.sequence_str || 'Standby'}</div>
+          ${stepHtml}
+        </div>`;
+      }).join('');
+    }
+
+    async function moveStep(vanId, idx, delta) {
+      const arr = draftSequences[vanId];
+      if (!arr) return;
+      const newIdx = idx + delta;
+      if (newIdx < 0 || newIdx >= arr.length) return;
+      const tmp = arr[idx];
+      arr[idx] = arr[newIdx];
+      arr[newIdx] = tmp;
+      // Immediately revalidate & re-simulate the edited sequence
+      await submitPlanModify({ [vanId]: arr });
+    }
+
+    async function proposePlan() {
+      pendingJobOverrides = {};
+      const r = await fetch('/plans/propose', {
+        method: 'POST', headers: {'Content-Type':'application/json'},
+        body: JSON.stringify({ seed: +seed.value, num_vans: +numVans.value, num_jobs: +numJobs.value })
+      });
+      const p = await r.json();
+      if (!r.ok) { alert(p.detail); return; }
+      renderPlanPreview(p);
+    }
+
+    async function submitPlanModify(changedSequences) {
+      if (!planId) return;
+      const seqPayload = changedSequences || {};
+      const r = await fetch(`/plans/${planId}/modify`, {
+        method: 'POST', headers: {'Content-Type':'application/json'},
+        body: JSON.stringify({ overrides: pendingJobOverrides, sequence_overrides: seqPayload })
+      });
+      const p = await r.json();
+      if (!r.ok) {
+        const errs = p.detail?.errors ? p.detail.errors.join(' | ') : JSON.stringify(p.detail);
+        planMeta.innerHTML = `<b style="color:#f87171;">EDIT BLOCKED (Safety Validation)</b><br>${errs}`;
+        if (currentPlan) {
+          draftSequences = {};
+          currentPlan.vehicle_plans.forEach(vp => {
+            draftSequences[vp.van_id] = (vp.steps || []).map(st => ({ kind: st.kind, target_id: st.target_id }));
+          });
+          renderPlanVehicleCards(currentPlan);
+        }
+        return;
+      }
+      renderPlanPreview(p);
+      await refreshFeedbackInfo();
+    }
+
+    async function modifyPlan() {
+      if (!planId) return;
+      const jid = ovJob.value.trim();
+      const vid = ovVan.value.trim();
+      if (jid && vid) {
+        pendingJobOverrides[jid] = vid;
+        // Remove reassigned job from any previous van's draft sequence so overrides don't conflict
+        Object.keys(draftSequences).forEach(v => {
+          draftSequences[v] = (draftSequences[v] || []).filter(st => !(st.kind === 'job' && st.target_id === jid));
+        });
+      }
+      // Send only non-empty sequences that differ from currentPlan (or empty when purely using overrides)
+      const changedSeqs = {};
+      if (currentPlan) {
+        currentPlan.vehicle_plans.forEach(vp => {
+          const orig = JSON.stringify((vp.steps || []).map(st => ({ kind: st.kind, target_id: st.target_id })));
+          const curArr = draftSequences[vp.van_id] || [];
+          if (curArr.length > 0 && JSON.stringify(curArr) !== orig) {
+            changedSeqs[vp.van_id] = curArr;
+          }
+        });
+      }
+      await submitPlanModify(changedSeqs);
+    }
+
+    async function approvePlan() {
+      const r = await fetch(`/plans/${planId}/approve`, { method: 'POST' });
+      const d = await r.json();
+      if (!r.ok) { alert(d.detail); return; }
+      planStatus = d.status; updatePlanButtons();
+      planMeta.innerHTML = `<b>${d.status}</b> — Ready to dispatch!`;
+    }
+
+    async function rejectPlan() {
+      const r = await fetch(`/plans/${planId}/reject`, {
+        method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ reason: 'Owner requested revision' })
+      });
+      const d = await r.json();
+      if (!r.ok) { alert(d.detail); return; }
+      planStatus = d.status; updatePlanButtons();
+      planMeta.innerHTML = `<b>${d.status}</b>`;
+    }
+
+    async function dispatchPlan() {
+      const r = await fetch(`/plans/${planId}/dispatch`, { method: 'POST' });
+      const d = await r.json();
+      if (!r.ok) { alert(d.detail); return; }
+      planStatus = d.status; updatePlanButtons();
+      planMeta.innerHTML = `<b>${d.status}</b> — Sent to ${Object.keys(d.vehicle_instructions).length} vehicles.`;
+    }
+
+    async function trainFromEdits() {
+      const r = await fetch('/ai/learn-from-feedback', {
+        method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ epochs: 12, kl_coef: 0.25 })
+      });
+      const d = await r.json();
+      if (d.adapted) {
+        alert(
+          `Production AI updated from ${d.num_samples} edits (${d.minor_samples} minor @ 0.35x, ${d.major_samples} major @ 1.0x)\n` +
+          `KL anchor to trial-and-error PPO: ${d.final_kl}\n` +
+          `Loss: ${d.initial_loss} -> ${d.final_loss}`
+        );
+      } else {
+        alert(d.message);
+      }
+      await refreshFeedbackInfo();
+    }
+
+    init();
+  </script>
+</body>
+</html>
